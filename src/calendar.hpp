@@ -11,9 +11,10 @@
 
 namespace mp {
 
-/// カレンダーから抽出した会議・予定イベント
+/// カレンダーから抽出した会議・予定イベント（必要最小限の項目のみ保持）
 struct MeetingEvent {
-    std::string id;
+    uint64_t id_hash = 0;
+    uint64_t dedup_hash = 0;
     std::string title;
     int64_t start_time = 0;
     std::string meeting_url;
@@ -26,6 +27,7 @@ struct MeetingEvent {
 /// カレンダー差分取得の結果状態
 enum class FetchStatus {
     Error,
+    AuthError,
     Unchanged,
     Updated,
 };
@@ -37,6 +39,9 @@ struct FetchResult {
     std::string etag;
 };
 
+/// ETag を最大限効かせるため 3 時間境界へ揃えた 6 時間先読みウィンドウ [start, end] を返す
+std::pair<int64_t, int64_t> compute_sync_window(int64_t now) noexcept;
+
 /// リフレッシュトークンから新しいアクセストークンを取得する
 std::optional<std::string> refresh_access_token(
     const HttpClient& client,
@@ -44,10 +49,12 @@ std::optional<std::string> refresh_access_token(
     std::string_view client_secret,
     std::string_view refresh_token);
 
-/// Google Calendar API から本日の今後の予定を差分取得する
-FetchResult fetch_today_events(
+/// 指定ウィンドウ [window_start, window_end] 内の今後の予定を差分取得する
+FetchResult fetch_window_events(
     const HttpClient& client,
     std::string_view access_token,
+    int64_t window_start,
+    int64_t window_end,
     std::string_view prev_etag = {});
 
 /// URL からオンライン会議サービス短縮名を判定する

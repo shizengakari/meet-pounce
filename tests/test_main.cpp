@@ -106,6 +106,15 @@ void test_rfc3339_and_url_codec() {
     auto t3 = mp::parse_rfc3339("2026-12-14T15:30:00.123+09:00");
     auto t4 = mp::parse_rfc3339("2026-12-14T06:30:00Z");
     CHECK(t3.has_value() && t4.has_value() && *t3 == *t4);
+    CHECK(mp::format_utc_rfc3339(*t4) == "2026-12-14T06:30:00Z");
+
+    const auto [ws, we] = mp::compute_sync_window(*t4);
+    CHECK(ws % (3 * 3600) == 0);
+    CHECK(ws <= *t4 && *t4 < ws + 3 * 3600);
+    CHECK(we - ws == 6 * 3600);
+
+    CHECK(mp::truncate_utf8("あいうえお", 7) == "あい");
+    CHECK(mp::fnv1a_64("event-1") != mp::fnv1a_64("event-2"));
 
     CHECK(mp::url_decode(mp::url_encode("a+b=c&d 日本語")) == "a+b=c&d 日本語");
 }

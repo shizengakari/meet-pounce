@@ -25,7 +25,8 @@ $crtFlag = if ($StaticRuntime) { "/MT" } else { "/MD" }
 $buildDirSlash = ($buildDir -replace '\\', '/') + "/"
 $commonFlags = "/nologo /std:c++20 /utf-8 /MP /EHsc /GR- /W4 /O1 /Os /GL /Gw /Gy $crtFlag /DNDEBUG /DUNICODE /D_UNICODE /I`"$root\src`" /Fo`"$buildDirSlash`""
 $linkFlags = "/link /OPT:REF /OPT:ICF /LTCG"
-$libs = "user32.lib shell32.lib advapi32.lib ole32.lib winhttp.lib winmm.lib ws2_32.lib windowsapp.lib"
+$delayFlags = "/DELAYLOAD:ole32.dll /DELAYLOAD:OLEAUT32.dll /DELAYLOAD:WINMM.dll /DELAYLOAD:WS2_32.dll /DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll /DELAYLOAD:api-ms-win-core-winrt-error-l1-1-1.dll"
+$libs = "user32.lib shell32.lib advapi32.lib imm32.lib ole32.lib winhttp.lib winmm.lib ws2_32.lib windowsapp.lib delayimp.lib"
 
 $coreSources = @(
     "src\common.cpp",
@@ -48,7 +49,7 @@ $outExe = "`"$buildDir\meet-pounce.exe`""
 $cmd = @(
     "call `"$vcvars`" >nul",
     "rc /nologo /fo $resFile `"$root\app.rc`"",
-    "cl $commonFlags $($coreSources -join ' ') $($appSources -join ' ') $resFile /Fe:$outExe $linkFlags /SUBSYSTEM:WINDOWS $libs"
+    "cl $commonFlags $($coreSources -join ' ') $($appSources -join ' ') $resFile /Fe:$outExe $linkFlags $delayFlags /SUBSYSTEM:WINDOWS $libs"
 ) -join " && "
 
 if ($Test) {

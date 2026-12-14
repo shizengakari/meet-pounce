@@ -71,14 +71,17 @@ std::string url_decode(std::string_view s);
 /// XML / HTML 特殊文字をエスケープする
 std::string escape_xml(std::string_view s);
 
+/// FNV-1a 64bit ハッシュを計算する
+uint64_t fnv1a_64(std::string_view s) noexcept;
+
+/// UTF-8 の文字境界を保ったまま最大バイト数以内に切り詰める
+std::string truncate_utf8(std::string_view s, size_t max_bytes);
+
 /// 現在の UTC Unix 秒を返す
 int64_t now_unix();
 
-/// ローカル日付を YYYYMMDD 形式で返す
-int local_date_key();
-
-/// 本日のローカル時刻を RFC3339 文字列で返す
-std::string local_day_rfc3339(int hour, int minute, int second);
+/// UTC Unix 秒を RFC3339 文字列 ("YYYY-MM-DDTHH:MM:SSZ") でフォーマットする
+std::string format_utc_rfc3339(int64_t unix_sec);
 
 /// RFC3339 文字列を UTC Unix 秒にパースする
 std::optional<int64_t> parse_rfc3339(std::string_view s);
@@ -104,8 +107,17 @@ bool is_on_battery();
 /// Windows 効率モード（EcoQoS）を有効にして消費電力を抑える
 void enable_efficiency_mode();
 
+/// プロセス全体で IME の自動注入を無効化する
+void disable_ime_for_process();
+
 /// 解放済みヒープ領域を圧縮して OS へ返却する（強制ページアウトは行わない）
 void compact_heap();
+
+/// 自身の実行ファイルを短命子プロセスとして起動する（stdin 経由で任意データ受け渡し可）
+bool spawn_self(std::wstring_view args, std::string_view stdin_payload = {}, bool wait = false);
+
+/// 標準入力から UTF-8 ペイロードを読み込む（子プロセス受信用）
+std::string read_stdin_utf8();
 
 /// 多重起動防止ロックを取得する（すでに起動中なら空のハンドルを返す）
 ScopedHandle acquire_single_instance_lock();

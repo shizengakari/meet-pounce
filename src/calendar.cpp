@@ -6,6 +6,10 @@
 namespace mp {
 namespace {
 
+constexpr int64_t kWindowStepSec = 3 * 3600;
+constexpr int64_t kWindowSpanSec = 6 * 3600;
+constexpr size_t kMaxTitleBytes = 120;
+
 constexpr char kTokenUrl[] = "https://oauth2.googleapis.com/token";
 constexpr char kCalendarBaseUrl[] = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 constexpr char kCalendarFields[] =
@@ -119,7 +123,17 @@ std::string_view find_conference_video_uri(const JsonValue& item) {
     return {};
 }
 
+/// 同一開始時刻＋タイトルの重複排除用ハッシュを計算する
+uint64_t make_dedup_hash(int64_t start_time, std::string_view title) noexcept {
+    return fnv1a_64(title) ^ (static_cast<uint64_t>(start_time) * 0x9E3779B97F4A7C15ULL);
+}
+
 } // namespace
+
+std::pair<int64_t, int64_t> compute_sync_window(int64_t now) noexcept {
+    const int64_t start = (now / kWindowStepSec) * kWindowStepSec;
+    return {start, start + kWindowSpanSec};
+}
 
 std::optional<std::string> refresh_access_token(
     const HttpClient& client,
@@ -140,28 +154,24 @@ std::optional<std::string> refresh_access_token(
     return token.empty() ? std::nullopt : std::optional<std::string>(std::move(token));
 }
 
-FetchResult fetch_today_events(
+FetchResult fetch_window_events(
     const HttpClient& client,
     std::string_view access_token,
+    int64_t window_start,
+    int64_t window_end,
     std::string_view prev_etag) {
-    const std::string time_min = local_day_rfc3339(0, 0, 0);
-    const std::string time_max = local_day_rfc3339(23, 59, 59);
-
     std::string url = kCalendarBaseUrl;
-    url += "?timeMin=" + url_encode(time_min);
-    url += "&timeMax=" + url_encode(time_max);
-    url += "&singleEvents=true&orderBy=startTime";
+    url += "?timeMin=" + url_encode(format_utc_rfc3339(window_start));
+    url += "&timeMax=" + url_encode(format_utc_rfc3339(window_end));
+    url += "&singleEvents=true&orderBy=startTime&maxResults=20";
     url += "&fields=" + url_encode(kCalendarFields);
 
     auto res = client.get(url, access_token, prev_etag);
     if (!res) return {};
 
-    if (res->status == 304) {
-        return {FetchStatus::Unchanged, {}, {}};
-    }
-    if (res->status < 200 || res->status >= 300) {
-        return {};
-    }
+    if (res->status == 304) return {FetchStatus::Unchanged, {}, {}};
+    if (res->status == 401) return {FetchStatus::AuthError, {}, {}};
+    if (res->status < 200 || res->status >= 300) return {};
 
     auto root = parse_json(res->body);
     if (!root || !root->is_object()) return {};
@@ -173,22 +183,25 @@ FetchResult fetch_today_events(
     const int64_t cutoff = now_unix() - 120;
     if (const auto* items = root->find("items")) {
         if (const auto* arr = items->as_array()) {
+            result.events.reserve(arr->size());
             for (const auto& item : *arr) {
                 const auto* start = item.find("start");
                 if (!start) continue;
                 const auto dt = parse_rfc3339(start->get_string("dateTime"));
                 if (!dt || *dt <= cutoff) continue;
 
-                std::string id = item.get_string("id");
-                std::string title = item.get_string("summary", "無題の予定");
-                if (title.empty()) title = "無題の予定";
+                const std::string raw_id = item.get_string("id");
+                std::string raw_title = item.get_string("summary", "無題の予定");
+                if (raw_title.empty()) raw_title = "無題の予定";
+                std::string title = truncate_utf8(raw_title, kMaxTitleBytes);
 
                 const std::string desc = item.get_string("description");
                 const std::string loc = item.get_string("location");
                 auto [meeting_url, service] = extract_meeting_url(desc, loc, find_conference_video_uri(item));
 
                 result.events.push_back({
-                    std::move(id),
+                    fnv1a_64(raw_id),
+                    make_dedup_hash(*dt, title),
                     std::move(title),
                     *dt,
                     std::move(meeting_url),

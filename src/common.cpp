@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 
+#include <imm.h>
+
 namespace mp {
 namespace {
 
@@ -122,6 +124,24 @@ std::string escape_xml(std::string_view s) {
     return out;
 }
 
+uint64_t fnv1a_64(std::string_view s) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : s) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::string truncate_utf8(std::string_view s, size_t max_bytes) {
+    if (s.size() <= max_bytes) return std::string(s);
+    size_t len = max_bytes;
+    while (len > 0 && (static_cast<unsigned char>(s[len]) & 0xC0) == 0x80) {
+        --len;
+    }
+    return std::string(s.substr(0, len));
+}
+
 int64_t now_unix() {
     FILETIME ft{};
     GetSystemTimeAsFileTime(&ft);
@@ -129,33 +149,19 @@ int64_t now_unix() {
     return static_cast<int64_t>(ticks / kTicksPerSec - kWindowsEpochDiffSec);
 }
 
-int local_date_key() {
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
-    return static_cast<int>(st.wYear) * 10000 + static_cast<int>(st.wMonth) * 100 + st.wDay;
-}
+std::string format_utc_rfc3339(int64_t unix_sec) {
+    const uint64_t ticks = (static_cast<uint64_t>(unix_sec) + kWindowsEpochDiffSec) * kTicksPerSec;
+    FILETIME ft{};
+    ft.dwLowDateTime = static_cast<DWORD>(ticks & 0xFFFFFFFFULL);
+    ft.dwHighDateTime = static_cast<DWORD>(ticks >> 32);
 
-std::string local_day_rfc3339(int hour, int minute, int second) {
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
+    SYSTEMTIME utc{};
+    if (!FileTimeToSystemTime(&ft, &utc)) return "1970-01-01T00:00:00Z";
 
-    TIME_ZONE_INFORMATION tzi{};
-    const DWORD tz_state = GetTimeZoneInformation(&tzi);
-    LONG bias = tzi.Bias;
-    if (tz_state == TIME_ZONE_ID_DAYLIGHT) {
-        bias += tzi.DaylightBias;
-    } else if (tz_state == TIME_ZONE_ID_STANDARD) {
-        bias += tzi.StandardBias;
-    }
-
-    const int offset_min = static_cast<int>(-bias);
-    const char sign = offset_min >= 0 ? '+' : '-';
-    const int abs_min = std::abs(offset_min);
-
-    char buf[40];
+    char buf[24];
     std::snprintf(
-        buf, sizeof(buf), "%04u-%02u-%02uT%02d:%02d:%02d%c%02d:%02d",
-        st.wYear, st.wMonth, st.wDay, hour, minute, second, sign, abs_min / 60, abs_min % 60);
+        buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02uZ",
+        utc.wYear, utc.wMonth, utc.wDay, utc.wHour, utc.wMinute, utc.wSecond);
     return buf;
 }
 
@@ -323,8 +329,83 @@ void enable_efficiency_mode() {
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 }
 
+void disable_ime_for_process() {
+    ImmDisableIME(static_cast<DWORD>(-1));
+}
+
 void compact_heap() {
     HeapCompact(GetProcessHeap(), 0);
+}
+
+bool spawn_self(std::wstring_view args, std::string_view stdin_payload, bool wait) {
+    wchar_t exe_path[MAX_PATH]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return false;
+
+    std::wstring cmdline = L"\"";
+    cmdline.append(exe_path, len);
+    cmdline += L"\" ";
+    cmdline += args;
+
+    ScopedHandle read_pipe;
+    ScopedHandle write_pipe;
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    BOOL inherit = FALSE;
+
+    if (!stdin_payload.empty()) {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+
+        HANDLE r = nullptr;
+        HANDLE w = nullptr;
+        if (!CreatePipe(&r, &w, &sa, static_cast<DWORD>(stdin_payload.size() + 64))) return false;
+        read_pipe.reset(r);
+        write_pipe.reset(w);
+        SetHandleInformation(write_pipe.get(), HANDLE_FLAG_INHERIT, 0);
+
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = read_pipe.get();
+        si.hStdOutput = INVALID_HANDLE_VALUE;
+        si.hStdError = INVALID_HANDLE_VALUE;
+        inherit = TRUE;
+    }
+
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = CreateProcessW(
+        exe_path, cmdline.data(), nullptr, nullptr, inherit,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    read_pipe.reset();
+    if (!ok) return false;
+
+    ScopedHandle proc(pi.hProcess);
+    CloseHandle(pi.hThread);
+
+    if (write_pipe) {
+        DWORD written = 0;
+        WriteFile(write_pipe.get(), stdin_payload.data(), static_cast<DWORD>(stdin_payload.size()), &written, nullptr);
+        write_pipe.reset();
+    }
+
+    if (wait) {
+        WaitForSingleObject(proc.get(), INFINITE);
+    }
+    return true;
+}
+
+std::string read_stdin_utf8() {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    if (!in || in == INVALID_HANDLE_VALUE) return {};
+
+    std::string out;
+    char buf[512];
+    DWORD read_bytes = 0;
+    while (ReadFile(in, buf, sizeof(buf), &read_bytes, nullptr) && read_bytes > 0) {
+        out.append(buf, read_bytes);
+        if (out.size() > 16384) break;
+    }
+    return out;
 }
 
 ScopedHandle acquire_single_instance_lock() {
