@@ -1,8 +1,10 @@
-/target
+/build
 *.exe
-**/*.rs.bk
+*.obj
+*.res
+*.pdb
+*.ilk
 *.json
-!Cargo.lock
 .env
 .DS_Store
 Thumbs.db
