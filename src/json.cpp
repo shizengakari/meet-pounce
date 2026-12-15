@@ -9,7 +9,7 @@ namespace {
 
 constexpr int kMaxJsonDepth = 64;
 
-/// Unicode コードポイントを UTF-8 として追記する
+/// Unicode コードポイントを UTF-8 で追記
 void append_utf8(std::string& out, uint32_t cp) {
     if (cp <= 0x7F) {
         out.push_back(static_cast<char>(cp));
@@ -223,7 +223,7 @@ private:
     size_t pos_ = 0;
 };
 
-/// JSON 文字列をエスケープして書き出す
+/// JSON 文字列をエスケープ出力
 void write_escaped_string(std::string& out, std::string_view s) {
     out.push_back('"');
     for (unsigned char c : s) {
@@ -249,7 +249,7 @@ void write_escaped_string(std::string& out, std::string_view s) {
     out.push_back('"');
 }
 
-/// JsonValue を再帰的に文字列化する
+/// JsonValue を再帰的に文字列化
 void write_value(std::string& out, const JsonValue& value, int indent, int level) {
     if (std::holds_alternative<std::nullptr_t>(value.data)) {
         out += "null";

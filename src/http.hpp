@@ -15,7 +15,7 @@ struct HttpResponse {
     std::string etag;
 };
 
-/// WinHTTP を利用した軽量 HTTPS クライアント
+/// WinHTTP による HTTPS クライアント
 class HttpClient {
 public:
     HttpClient();
@@ -24,13 +24,13 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
 
-    /// Bearer 認証付き GET リクエストを送信する
+    /// Bearer 認証付き GET 送信
     std::optional<HttpResponse> get(
         std::string_view url,
         std::string_view bearer_token,
         std::string_view if_none_match = {}) const;
 
-    /// application/x-www-form-urlencoded で POST リクエストを送信する
+    /// フォーム形式で POST 送信
     std::optional<HttpResponse> post_form(
         std::string_view url,
         const std::vector<std::pair<std::string_view, std::string_view>>& params) const;

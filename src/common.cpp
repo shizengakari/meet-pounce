@@ -13,7 +13,13 @@ constexpr uint64_t kWindowsEpochDiffSec = 11644473600ULL;
 constexpr uint64_t kTicksPerSec = 10000000ULL;
 constexpr wchar_t kSingleInstanceMutex[] = L"Local\\MeetPounce_SingleInstance_Mutex";
 
-/// グレゴリオ暦の日付を 1970-01-01 基準の日数に変換する
+#ifndef PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+constexpr ULONG kIgnoreTimerResolution = 0x4;
+#else
+constexpr ULONG kIgnoreTimerResolution = PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
+#endif
+
+/// グレゴリオ暦を 1970-01-01 基準の日数へ変換
 int64_t days_from_civil(int year, unsigned month, unsigned day) {
     year -= (month <= 2) ? 1 : 0;
     const int era = (year >= 0 ? year : year - 399) / 400;
@@ -23,7 +29,7 @@ int64_t days_from_civil(int year, unsigned month, unsigned day) {
     return static_cast<int64_t>(era) * 146097 + static_cast<int64_t>(doe) - 719468;
 }
 
-/// 16進文字を数値に変換する
+/// 16 進文字を数値へ変換
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
     if (c >= 'a' && c <= 'f') return c - 'a' + 10;
@@ -31,7 +37,7 @@ int hex_digit(char c) {
     return -1;
 }
 
-/// 固定桁の符号なし整数をパースする
+/// 固定桁の整数をパース
 bool parse_digits(std::string_view s, size_t pos, size_t count, int& out) {
     if (pos + count > s.size()) return false;
     int val = 0;
@@ -231,7 +237,7 @@ bool reg_set_sz(std::wstring_view subkey, std::wstring_view name, std::wstring_v
     const std::wstring name_s(name);
     const std::wstring val_s(value);
 
-    // 同一値が既に登録済みなら SSD への不要なレジストリ書き込みを省く
+    // 同一値が登録済みなら書き込みを省略
     HKEY hread = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, key_s.c_str(), 0, KEY_READ, &hread) == ERROR_SUCCESS) {
         DWORD type = 0;
@@ -266,7 +272,7 @@ bool reg_set_dword(std::wstring_view subkey, std::wstring_view name, uint32_t va
     const std::wstring key_s(subkey);
     const std::wstring name_s(name);
 
-    // 同一値が既に登録済みなら SSD への不要なレジストリ書き込みを省く
+    // 同一値が登録済みなら書き込みを省略
     HKEY hread = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, key_s.c_str(), 0, KEY_READ, &hread) == ERROR_SUCCESS) {
         DWORD type = 0;
@@ -315,16 +321,17 @@ bool reg_value_exists(std::wstring_view subkey, std::wstring_view name) {
     return exists;
 }
 
-bool is_on_battery() {
+PowerState query_power_state() {
     SYSTEM_POWER_STATUS status{};
-    return GetSystemPowerStatus(&status) != 0 && status.ACLineStatus == 0;
+    if (GetSystemPowerStatus(&status) == 0) return {};
+    return {status.ACLineStatus == 0, status.SystemStatusFlag == 1};
 }
 
 void enable_efficiency_mode() {
     PROCESS_POWER_THROTTLING_STATE throttling{};
     throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
-    throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
-    throttling.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | kIgnoreTimerResolution;
+    throttling.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED | kIgnoreTimerResolution;
     SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &throttling, sizeof(throttling));
     SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
 }
@@ -454,7 +461,7 @@ std::optional<std::vector<uint8_t>> read_file_bytes(std::wstring_view path) {
 }
 
 bool write_file_utf8(std::wstring_view path, std::string_view content) {
-    // 内容が既存ファイルと完全一致する場合は SSD への書き込みを行わない
+    // 既存内容と一致する場合は書き込みを省略
     if (auto existing = read_file_bytes(path)) {
         if (existing->size() == content.size() &&
             (content.empty() || std::memcmp(existing->data(), content.data(), content.size()) == 0)) {

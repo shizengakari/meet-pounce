@@ -48,7 +48,7 @@ bool is_meet_path_char(char c) noexcept {
 bool is_url_noslash(char c) noexcept { return is_url_char(c, false); }
 bool is_url_withslash(char c) noexcept { return is_url_char(c, true); }
 
-/// テキスト内から対応会議サービスの URL を走査する
+/// テキストから対応会議サービスの URL を走査
 std::optional<std::pair<std::string, const char*>> scan_service_url(std::string_view text) {
     size_t pos = 0;
     while ((pos = text.find("http", pos)) != std::string_view::npos) {
@@ -104,7 +104,7 @@ std::optional<std::pair<std::string, const char*>> scan_service_url(std::string_
     return std::nullopt;
 }
 
-/// conferenceData から video エントリポイント URI を取得する
+/// conferenceData から video エントリポイント URI を取得
 std::string_view find_conference_video_uri(const JsonValue& item) {
     const auto* conf = item.find("conferenceData");
     if (!conf) return {};
@@ -123,7 +123,7 @@ std::string_view find_conference_video_uri(const JsonValue& item) {
     return {};
 }
 
-/// 同一開始時刻＋タイトルの重複排除用ハッシュを計算する
+/// 同一開始時刻とタイトルの重複排除ハッシュを計算
 uint64_t make_dedup_hash(int64_t start_time, std::string_view title) noexcept {
     return fnv1a_64(title) ^ (static_cast<uint64_t>(start_time) * 0x9E3779B97F4A7C15ULL);
 }
@@ -174,11 +174,13 @@ FetchResult fetch_window_events(
     if (res->status < 200 || res->status >= 300) return {};
 
     auto root = parse_json(res->body);
+    std::string header_etag = std::move(res->etag);
+    res.reset();
     if (!root || !root->is_object()) return {};
 
     FetchResult result;
     result.status = FetchStatus::Updated;
-    result.etag = !res->etag.empty() ? std::move(res->etag) : root->get_string("etag");
+    result.etag = !header_etag.empty() ? std::move(header_etag) : root->get_string("etag");
 
     const int64_t cutoff = now_unix() - 120;
     if (const auto* items = root->find("items")) {

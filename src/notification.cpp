@@ -19,7 +19,7 @@ namespace {
 constexpr wchar_t kAppId[] = L"MeetPounce";
 constexpr wchar_t kAppDisplayName[] = L"Meet Pounce";
 
-/// Windows に通知アプリ情報を一度だけ登録する（登録済みなら書き込みを行わない）
+/// 通知アプリ情報を一度だけ登録
 void ensure_app_registered() {
     static std::once_flag once;
     std::call_once(once, [] {
@@ -46,7 +46,7 @@ void write_i16_le(uint8_t* p, int16_t v) noexcept {
     p[1] = static_cast<uint8_t>(u >> 8);
 }
 
-/// 指定 WAV ファイルを同期再生してメモリを返却する
+/// WAV を同期再生してヒープ圧縮
 void play_sound_sync(std::wstring path, uint32_t sound_volume) {
     if (sound_volume != 100) {
         if (auto wav = read_file_bytes(path)) {
@@ -62,7 +62,7 @@ void play_sound_sync(std::wstring path, uint32_t sound_volume) {
     compact_heap();
 }
 
-/// トースト送信・WinRT キャッシュ解放・音声再生を 1 スレッド内で完結させる
+/// トースト送信と音声再生を 1 スレッドで実行
 bool show_toast_and_sound_sync(
     std::string xml,
     std::string sound_type,
@@ -75,7 +75,7 @@ bool show_toast_and_sound_sync(
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
         apartment_inited = true;
     } catch (...) {
-        // 既に別モードで初期化済みの場合はそのまま利用する
+        // 既に初期化済みなら既存アパートメントを利用
     }
 
     try {
@@ -94,7 +94,7 @@ bool show_toast_and_sound_sync(
         ok = false;
     }
 
-    // 送信直後に WinRT ファクトリキャッシュと未使用 COM DLL を即時解放する
+    // WinRT キャッシュと未使用 COM DLL を即時解放
     winrt::clear_factory_cache();
     CoFreeUnusedLibrariesEx(0, 0);
     if (apartment_inited) {

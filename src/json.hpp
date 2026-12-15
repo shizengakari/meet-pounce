@@ -11,7 +11,7 @@
 
 namespace mp {
 
-/// 依存ライブラリなしで扱う軽量 JSON 値型
+/// 軽量 JSON 値型
 struct JsonValue {
     using Array = std::vector<JsonValue>;
     using Object = std::vector<std::pair<std::string, JsonValue>>;
@@ -72,10 +72,10 @@ struct JsonValue {
     }
 };
 
-/// JSON 文字列をパースする
+/// JSON 文字列をパース
 std::optional<JsonValue> parse_json(std::string_view text);
 
-/// JsonValue を整形済み JSON 文字列にシリアライズする
+/// JsonValue を JSON 文字列へシリアライズ
 std::string dump_json(const JsonValue& value, int indent = 2);
 
 } // namespace mp

@@ -2,6 +2,8 @@
 
 #include "common.hpp"
 
+#include <algorithm>
+
 #include <winhttp.h>
 
 namespace mp {
@@ -9,8 +11,10 @@ namespace {
 
 constexpr wchar_t kUserAgent[] = L"MeetPounce/1.0";
 constexpr int kHttpTimeoutMs = 15000;
+constexpr size_t kMaxResponseBytes = 1024 * 1024;
+constexpr size_t kMaxReserveBytes = 512 * 1024;
 
-/// WinHTTP ハンドルを RAII で解放するラッパー
+/// WinHTTP ハンドルの RAII ラッパー
 class ScopedHInternet {
 public:
     explicit ScopedHInternet(HINTERNET h = nullptr) : handle_(h) {}
@@ -28,7 +32,7 @@ private:
     HINTERNET handle_ = nullptr;
 };
 
-/// レスポンスヘッダから文字列を取得する
+/// レスポンスヘッダを UTF-8 で取得
 std::string query_header_utf8(HINTERNET req, DWORD info_level) {
     DWORD size = 0;
     WinHttpQueryHeaders(req, info_level, WINHTTP_HEADER_NAME_BY_INDEX, nullptr, &size, WINHTTP_NO_HEADER_INDEX);
@@ -156,10 +160,26 @@ std::optional<HttpResponse> HttpClient::request(
     res.status = static_cast<int>(status_code);
     res.etag = query_header_utf8(req.get(), WINHTTP_QUERY_ETAG);
 
+    DWORD content_len = 0;
+    DWORD cl_size = sizeof(content_len);
+    if (WinHttpQueryHeaders(
+            req.get(),
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,
+            &content_len,
+            &cl_size,
+            WINHTTP_NO_HEADER_INDEX) &&
+        content_len > 0) {
+        res.body.reserve(std::min<size_t>(content_len, kMaxReserveBytes));
+    }
+
     char chunk[4096];
     DWORD avail = 0;
     while (WinHttpQueryDataAvailable(req.get(), &avail) && avail > 0) {
-        DWORD to_read = (avail < sizeof(chunk)) ? avail : static_cast<DWORD>(sizeof(chunk));
+        if (res.body.size() >= kMaxResponseBytes) break;
+        const size_t remaining = kMaxResponseBytes - res.body.size();
+        const DWORD cap = static_cast<DWORD>(std::min<size_t>(sizeof(chunk), remaining));
+        const DWORD to_read = (avail < cap) ? avail : cap;
         DWORD read_now = 0;
         if (!WinHttpReadData(req.get(), chunk, to_read, &read_now) || read_now == 0) {
             break;

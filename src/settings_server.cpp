@@ -5,13 +5,13 @@
 #include "http.hpp"
 #include "json.hpp"
 #include "notification.hpp"
-#include "tray.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <unordered_map>
 
+#include <shellapi.h>
 #include <winsock2.h>
 #include <ws2tcpip.h>
 
@@ -24,7 +24,13 @@ constexpr int kCloseGraceTimeoutMs = 1500;
 
 std::atomic<bool> g_server_running{false};
 
-/// Winsock2 の初期化・終了を RAII 管理するラッパー
+/// 既定ブラウザで URL を開く
+void open_browser(std::string_view url) {
+    const std::wstring wurl = to_wide(url);
+    ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+/// Winsock2 の RAII ラッパー
 class WsaScope {
 public:
     WsaScope() {
@@ -40,7 +46,7 @@ private:
     bool ok_ = false;
 };
 
-/// SOCKET ハンドルを RAII 管理するラッパー
+/// SOCKET の RAII ラッパー
 class ScopedSocket {
 public:
     explicit ScopedSocket(SOCKET s = INVALID_SOCKET) : sock_(s) {}
@@ -58,7 +64,7 @@ private:
     SOCKET sock_ = INVALID_SOCKET;
 };
 
-/// 前後の空白を除去する
+/// 前後の空白を除去
 std::string trim(std::string_view s) {
     size_t b = 0;
     while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
@@ -67,7 +73,7 @@ std::string trim(std::string_view s) {
     return std::string(s.substr(b, e - b));
 }
 
-/// クエリ文字列をキー・値マップに分解する
+/// クエリ文字列を分解
 std::unordered_map<std::string, std::string> parse_query(std::string_view q) {
     std::unordered_map<std::string, std::string> map;
     while (!q.empty()) {
@@ -85,7 +91,7 @@ std::unordered_map<std::string, std::string> parse_query(std::string_view q) {
     return map;
 }
 
-/// 文字列を範囲制限付きの符号なし整数にパースする
+/// 範囲制限付きで整数パース
 template <typename T>
 std::optional<T> parse_clamped_int(std::string_view s, T min_v, T max_v) {
     T val = 0;
@@ -94,7 +100,7 @@ std::optional<T> parse_clamped_int(std::string_view s, T min_v, T max_v) {
     return std::clamp(val, min_v, max_v);
 }
 
-/// 全バイトをソケットへ送信する
+/// 全バイトをソケットへ送信
 void send_all(SOCKET sock, std::string_view data) {
     size_t sent = 0;
     while (sent < data.size()) {
@@ -104,7 +110,7 @@ void send_all(SOCKET sock, std::string_view data) {
     }
 }
 
-/// HTTP/1.1 200 OK レスポンスを送信する
+/// HTTP 200 レスポンスを送信
 void send_http(SOCKET sock, std::string_view content_type, std::string_view body) {
     std::string header = "HTTP/1.1 200 OK\r\nContent-Type: ";
     header += content_type;
@@ -114,7 +120,7 @@ void send_http(SOCKET sock, std::string_view content_type, std::string_view body
     send_all(sock, body);
 }
 
-/// OAuth 認可コードをリフレッシュトークンとメールアドレスへ交換する
+/// OAuth コードをトークンとメールへ交換
 bool exchange_oauth_code(std::string_view code, AppConfig& cfg) {
     const std::string redirect_uri = "http://127.0.0.1:" + std::to_string(kSettingsPort) + "/oauth-callback";
     HttpClient client;
@@ -145,7 +151,7 @@ bool exchange_oauth_code(std::string_view code, AppConfig& cfg) {
     return true;
 }
 
-/// 通知ルール設定カードの HTML を生成する
+/// 通知ルールカードの HTML を生成
 std::string render_notify_card(
     std::string_view title,
     std::string_view enable_name,
@@ -209,7 +215,7 @@ std::string render_notify_card(
     return html;
 }
 
-/// 設定画面全体の HTML を生成する
+/// 設定画面の HTML を生成
 std::string render_settings_html(const AppConfig& cfg, bool startup_enabled) {
     std::string acc_rows;
     if (cfg.accounts.empty()) {
@@ -351,7 +357,7 @@ function testSound(soundId, volId, minsId, kind) {
     return html;
 }
 
-/// 1 リクエストを処理する（true を返したらサーバーを終了）
+/// 1 リクエストを処理し終了要否を返す
 bool handle_request(SOCKET client, int& timeout_ms) {
     char buf[4096];
     const int n = recv(client, buf, sizeof(buf), 0);

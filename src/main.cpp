@@ -20,8 +20,10 @@ namespace {
 constexpr int64_t kTokenTtlSec = 3000;
 constexpr int64_t kEventCutoffSec = 120;
 constexpr int64_t kSoonThresholdSec = 30 * 60;
+constexpr ULONG kCoalesceAcMs = 30000;
+constexpr ULONG kCoalesceBatteryMs = 60000;
 
-/// アカウント単位の最小キャッシュ（直近 6 時間ウィンドウ分のみ保持）
+/// アカウント単位の最小キャッシュ
 struct AccountCache {
     std::string email;
     std::string access_token;
@@ -30,30 +32,33 @@ struct AccountCache {
     std::vector<MeetingEvent> events;
 };
 
-/// 通知済みイベントの軽量記録（文字列を持たずハッシュのみ保持）
+/// 通知済みイベントのハッシュ記録
 struct NotifiedEntry {
     uint64_t id_hash = 0;
     uint64_t dedup_hash = 0;
     int64_t start_time = 0;
 };
 
-/// UI スレッドとワーカースレッド間で共有する制御状態
+/// UI とワーカー間で共有する制御状態
 struct AppState {
     ScopedHandle wake_event;
     std::atomic<bool> sync_requested{true};
     std::atomic<bool> reload_config{true};
+    std::atomic<bool> reset_backoff{false};
+    std::atomic<bool> display_on{true};
     std::atomic<bool> quit_requested{false};
     std::atomic<bool> settings_open{false};
 };
 
-/// ワーカーを即時起床して同期を要求する
+/// ワーカーを即時起床して同期を要求
 void trigger_sync(AppState& state, bool reload_cfg) {
     if (reload_cfg) state.reload_config.store(true, std::memory_order_release);
+    state.reset_backoff.store(true, std::memory_order_release);
     state.sync_requested.store(true, std::memory_order_release);
     SetEvent(state.wake_event.get());
 }
 
-/// 通知処理を短命子プロセス（--notify）へ委譲し、常駐側に WinRT/音声 DLL を載せない
+/// 通知処理を短命子プロセスへ委譲
 void launch_notify(
     std::string_view title,
     std::string_view service,
@@ -72,11 +77,11 @@ void launch_notify(
     spawn_self(L"--notify", dump_json(payload, 0), false);
 }
 
-/// 設定画面を短命子プロセス（--settings）で開き、終了後に設定を再読込・再同期する
+/// 設定画面を短命子プロセスで起動
 void open_settings_async(AppState& state) {
     bool expected = false;
     if (!state.settings_open.compare_exchange_strong(expected, true)) {
-        // 既に起動中なら既存サーバーの URL をブラウザで開かせる
+        // 既に起動中なら既存 URL を開く
         spawn_self(L"--settings", {}, false);
         return;
     }
@@ -88,19 +93,37 @@ void open_settings_async(AppState& state) {
     }).detach();
 }
 
-/// 予定の近さと電源状態から最適な次回同期間隔（秒）を算出する
-int64_t compute_sync_interval_sec(bool on_battery, bool has_next_event, int64_t sec_to_next) noexcept {
-    if (!has_next_event) {
-        return on_battery ? 3600 : 1800; // 予定なし: AC 30分 / バッテリー 60分
+/// 電源状態と予定の近さから同期間隔を算出
+int64_t compute_sync_interval_sec(
+    PowerState power,
+    bool has_next_event,
+    int64_t sec_to_next,
+    uint32_t fail_streak) noexcept {
+    int64_t base = 0;
+    if (power.power_saver) {
+        if (!has_next_event) base = 5400;
+        else if (sec_to_next <= kSoonThresholdSec) base = 1200;
+        else base = 2700;
+    } else if (power.on_battery) {
+        if (!has_next_event) base = 3600;
+        else if (sec_to_next <= kSoonThresholdSec) base = 900;
+        else base = 1800;
+    } else {
+        if (!has_next_event) base = 1800;
+        else if (sec_to_next <= kSoonThresholdSec) base = 600;
+        else base = 900;
     }
-    if (sec_to_next <= kSoonThresholdSec) {
-        return on_battery ? 900 : 600;   // 30分以内: AC 10分 / バッテリー 15分
+
+    if (fail_streak > 0) {
+        const uint32_t shift = std::min(fail_streak, 2u);
+        const int64_t cap = power.power_saver ? 5400 : 3600;
+        base = std::min(base << shift, cap);
     }
-    return on_battery ? 1800 : 900;      // それ以外: AC 15分 / バッテリー 30分
+    return base;
 }
 
-/// 1 アカウント分の 6 時間ウィンドウ予定を差分同期する
-void sync_single_account(
+/// 1 アカウント分の予定を差分同期し成否を返す
+bool sync_single_account(
     const HttpClient& client,
     const AppConfig& cfg,
     const Account& acc,
@@ -121,7 +144,7 @@ void sync_single_account(
         auto tok = refresh_access_token(client, cfg.client_id, cfg.client_secret, acc.refresh_token);
         if (!tok) {
             prune_cache();
-            return;
+            return false;
         }
         cache.access_token = std::move(*tok);
         cache.token_obtained_at = now;
@@ -129,7 +152,7 @@ void sync_single_account(
 
     FetchResult res = fetch_window_events(client, cache.access_token, window_start, window_end, cache.etag);
 
-    // 401（トークン失効）時のみ再取得してリトライし、オフライン時は無駄な通信を行わない
+    // 401 時のみトークンを再取得しオフライン時は再試行しない
     if (res.status == FetchStatus::AuthError) {
         if (auto new_tok = refresh_access_token(client, cfg.client_id, cfg.client_secret, acc.refresh_token)) {
             cache.access_token = std::move(*new_tok);
@@ -142,12 +165,14 @@ void sync_single_account(
         cache.etag = std::move(res.etag);
         cache.events = std::move(res.events);
         cache.events.shrink_to_fit();
-    } else {
-        prune_cache();
+        return true;
     }
+
+    prune_cache();
+    return res.status == FetchStatus::Unchanged;
 }
 
-/// アカウント別キャッシュから指定メールのエントリを取得・作成する
+/// 指定メールのキャッシュを取得または作成
 AccountCache& get_or_create_cache(std::vector<AccountCache>& caches, const std::string& email) {
     for (auto& c : caches) {
         if (c.email == email) return c;
@@ -156,7 +181,7 @@ AccountCache& get_or_create_cache(std::vector<AccountCache>& caches, const std::
     return caches.back();
 }
 
-/// 通知済みか判定する（ID または同一時刻＋タイトルで重複抑止）
+/// ID または時刻とタイトルで通知済みか判定
 bool is_notified(const std::vector<NotifiedEntry>& notified, const MeetingEvent& ev) noexcept {
     for (const auto& n : notified) {
         if (n.id_hash == ev.id_hash || n.dedup_hash == ev.dedup_hash) return true;
@@ -164,8 +189,25 @@ bool is_notified(const std::vector<NotifiedEntry>& notified, const MeetingEvent&
     return false;
 }
 
-/// 同期と通知スケジューリングを 1 スレッド・最小メモリで実行するループ
+/// コアレッシング対応タイマーまたはイベントで起床まで待機
+void wait_for_next_event(HANDLE wake_event, HANDLE timer, int64_t wait_sec, ULONG tolerable_ms) {
+    if (wait_sec < 0 || !timer) {
+        if (timer) CancelWaitableTimer(timer);
+        WaitForSingleObject(wake_event, INFINITE);
+        return;
+    }
+
+    LARGE_INTEGER due{};
+    due.QuadPart = -std::max<int64_t>(1, wait_sec) * 10000000LL;
+    SetWaitableTimerEx(timer, &due, 0, nullptr, nullptr, nullptr, tolerable_ms);
+
+    HANDLE handles[2] = {wake_event, timer};
+    WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+}
+
+/// 同期と通知スケジューリングの統合ループ
 void scheduler_loop(AppState* state) {
+    ScopedHandle timer(CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS));
     std::vector<AccountCache> caches;
     std::vector<NotifiedEntry> notified;
     AppConfig cfg = AppConfig::load();
@@ -173,6 +215,7 @@ void scheduler_loop(AppState* state) {
     int64_t last_window_start = -1;
     int64_t last_sync_at = 0;
     int64_t next_sync_at = 0;
+    uint32_t fail_streak = 0;
     bool has_upcoming = false;
     int64_t next_event_start = 0;
 
@@ -180,25 +223,29 @@ void scheduler_loop(AppState* state) {
         const int64_t now = now_unix();
         const auto [win_start, win_end] = compute_sync_window(now);
         const bool window_shifted = (last_window_start != -1 && win_start != last_window_start);
+        const bool screen_on = state->display_on.load(std::memory_order_acquire);
 
         if (window_shifted) {
             for (auto& c : caches) c.etag.clear();
         }
+        if (state->reset_backoff.exchange(false, std::memory_order_acq_rel)) {
+            fail_streak = 0;
+        }
 
+        const PowerState power = query_power_state();
         if (last_sync_at > 0) {
             const int64_t sec_to_next = has_upcoming ? std::max<int64_t>(0, next_event_start - now) : 0;
-            next_sync_at = last_sync_at + compute_sync_interval_sec(is_on_battery(), has_upcoming, sec_to_next);
+            next_sync_at = last_sync_at + compute_sync_interval_sec(power, has_upcoming, sec_to_next, fail_streak);
         }
 
         const bool sync_forced = state->sync_requested.exchange(false, std::memory_order_acq_rel);
         const bool reload_cfg = state->reload_config.exchange(false, std::memory_order_acq_rel);
+        if (reload_cfg) cfg = AppConfig::load();
+
         const bool active_monitoring = cfg.is_configured() && (cfg.meeting_enabled || cfg.event_enabled);
+        const bool due_sync = active_monitoring && screen_on && (window_shifted || now >= next_sync_at);
 
-        if (reload_cfg) {
-            cfg = AppConfig::load();
-        }
-
-        if (sync_forced || window_shifted || (active_monitoring && now >= next_sync_at)) {
+        if (sync_forced || due_sync) {
             caches.erase(
                 std::remove_if(caches.begin(), caches.end(), [&](const AccountCache& c) {
                     return std::none_of(cfg.accounts.begin(), cfg.accounts.end(),
@@ -207,17 +254,22 @@ void scheduler_loop(AppState* state) {
                 caches.end());
 
             const int64_t cutoff = now - kEventCutoffSec;
-            if (cfg.is_configured() && (cfg.meeting_enabled || cfg.event_enabled)) {
+            if (active_monitoring) {
                 HttpClient client;
+                bool any_ok = false;
                 for (const auto& acc : cfg.accounts) {
                     auto& cache = get_or_create_cache(caches, acc.email);
-                    sync_single_account(client, cfg, acc, cache, win_start, win_end, cutoff);
+                    if (sync_single_account(client, cfg, acc, cache, win_start, win_end, cutoff)) {
+                        any_ok = true;
+                    }
                 }
+                fail_streak = any_ok ? 0 : std::min(fail_streak + 1, 4u);
             } else {
                 for (auto& c : caches) {
                     c.events.clear();
                     c.events.shrink_to_fit();
                 }
+                fail_streak = 0;
             }
 
             last_window_start = win_start;
@@ -234,7 +286,7 @@ void scheduler_loop(AppState* state) {
             notified.end());
         if (notified.empty()) notified.shrink_to_fit();
 
-        // 重複コピーを作らずキャッシュを直接走査して最短の通知対象を求める
+        // キャッシュを直接走査して最短の通知対象を抽出
         const MeetingEvent* next_event = nullptr;
         NotifyRule next_rule{};
         int64_t next_trigger = 0;
@@ -283,25 +335,35 @@ void scheduler_loop(AppState* state) {
             update_tray_tooltip("Meet Pounce - 初期設定が必要です (右クリックで設定)");
         }
 
-        if (!cfg.is_configured() || (!cfg.meeting_enabled && !cfg.event_enabled)) {
-            WaitForSingleObject(state->wake_event.get(), INFINITE);
+        if (!active_monitoring) {
+            wait_for_next_event(state->wake_event.get(), timer.get(), -1, 0);
             continue;
         }
 
-        const int64_t sec_to_next = has_upcoming ? std::max<int64_t>(0, next_event_start - check_now) : 0;
-        next_sync_at = last_sync_at + compute_sync_interval_sec(is_on_battery(), has_upcoming, sec_to_next);
-
-        int64_t wait_sec = std::max<int64_t>(1, next_sync_at - check_now);
-        if (next_event) {
-            wait_sec = std::min(wait_sec, std::max<int64_t>(1, next_trigger - check_now));
+        // 画面消灯中は同期を止めキャッシュ済み予定の通知時刻のみ正確に待機
+        if (!screen_on) {
+            const int64_t wait_sec = next_event ? std::max<int64_t>(1, next_trigger - check_now) : -1;
+            wait_for_next_event(state->wake_event.get(), timer.get(), wait_sec, 0);
+            continue;
         }
 
-        const DWORD wait_ms = static_cast<DWORD>(std::min<int64_t>(wait_sec * 1000, 3600000LL));
-        WaitForSingleObject(state->wake_event.get(), wait_ms);
+        const PowerState cur_power = query_power_state();
+        const int64_t sec_to_next = has_upcoming ? std::max<int64_t>(0, next_event_start - check_now) : 0;
+        next_sync_at = last_sync_at + compute_sync_interval_sec(cur_power, has_upcoming, sec_to_next, fail_streak);
+
+        const int64_t sync_wait = std::max<int64_t>(1, next_sync_at - check_now);
+        const int64_t notify_wait = next_event ? std::max<int64_t>(1, next_trigger - check_now) : sync_wait + 1;
+
+        if (next_event && notify_wait <= sync_wait) {
+            wait_for_next_event(state->wake_event.get(), timer.get(), notify_wait, 0);
+        } else {
+            const ULONG coalesce = (cur_power.on_battery || cur_power.power_saver) ? kCoalesceBatteryMs : kCoalesceAcMs;
+            wait_for_next_event(state->wake_event.get(), timer.get(), sync_wait, coalesce);
+        }
     }
 }
 
-/// 標準入力の JSON ペイロードから通知を実行する（--notify 短命子プロセス用）
+/// 標準入力の JSON ペイロードから通知を実行
 int run_notify_worker() {
     auto json = parse_json(read_stdin_utf8());
     if (!json || !json->is_object()) return 1;
@@ -317,7 +379,7 @@ int run_notify_worker() {
     return 0;
 }
 
-/// コマンドライン引数に指定オプションが含まれるか判定する
+/// 指定コマンドライン引数の有無を判定
 bool has_cli_flag(int argc, LPWSTR* argv, const wchar_t* flag) {
     for (int i = 1; i < argc; ++i) {
         if (std::wcscmp(argv[i], flag) == 0) return true;
@@ -383,6 +445,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             mp::trigger_sync(state, false);
             break;
         case mp::TrayCommand::PowerModeChanged:
+            SetEvent(state.wake_event.get());
+            break;
+        case mp::TrayCommand::DisplayOn:
+            state.display_on.store(true, std::memory_order_release);
+            state.reset_backoff.store(true, std::memory_order_release);
+            SetEvent(state.wake_event.get());
+            break;
+        case mp::TrayCommand::DisplayOff:
+            state.display_on.store(false, std::memory_order_release);
             SetEvent(state.wake_event.get());
             break;
         case mp::TrayCommand::TestToast: {

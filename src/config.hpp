@@ -45,40 +45,40 @@ struct AppConfig {
 
     bool operator==(const AppConfig&) const = default;
 
-    /// 設定ファイルのパスを返す（create_dir=true 時のみ保存先ディレクトリを作成）
+    /// 設定ファイルのパスを取得
     static std::wstring file_path(bool create_dir = false);
 
-    /// ディスクから設定を読み込む（未作成時はデフォルト値）
+    /// ディスクから設定を読み込み
     static AppConfig load();
 
-    /// JSON 値から設定を復元する
+    /// JSON 値から設定を復元
     static AppConfig from_json(const JsonValue& root);
 
-    /// 設定を JSON 値へ変換する
+    /// 設定を JSON 値へ変換
     JsonValue to_json() const;
 
-    /// 設定をディスクへ保存する
+    /// 設定をディスクへ保存
     bool save() const;
 
-    /// 予定種別に応じた通知ルールを返す
+    /// 予定種別に応じた通知ルールを取得
     NotifyRule rule_for(bool is_online) const noexcept;
 
-    /// 連携アカウントを追加または更新して保存する
+    /// 連携アカウントを追加または更新して保存
     void add_or_update_account(std::string email, std::string refresh_token);
 
-    /// 連携アカウントを削除して保存する
+    /// 連携アカウントを削除して保存
     void remove_account(std::string_view email);
 
-    /// OAuth クライアントとアカウントが設定済みか判定する
+    /// OAuth とアカウントが設定済みか判定
     bool is_configured() const noexcept {
         return !client_id.empty() && !accounts.empty();
     }
 };
 
-/// Windows スタートアップ自動起動を設定する
+/// スタートアップ自動起動を設定
 bool set_startup(bool enable);
 
-/// Windows スタートアップ自動起動が有効か判定する
+/// スタートアップ自動起動が有効か判定
 bool is_startup_enabled();
 
 } // namespace mp

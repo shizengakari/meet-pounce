@@ -5,23 +5,22 @@
 
 namespace mp {
 
-/// タスクトレイおよび OS 電源イベントからのコマンド
+/// タスクトレイと電源・表示イベントのコマンド
 enum class TrayCommand {
     OpenSettings,
     SyncNow,
     TestToast,
     PowerResume,
     PowerModeChanged,
+    DisplayOn,
+    DisplayOff,
     Quit,
 };
 
-/// 既定のブラウザで URL を開く
-void open_browser(std::string_view url);
-
-/// タスクトレイアイコンのツールチップを更新する（重複更新はスキップ）
+/// トレイアイコンのツールチップを更新
 void update_tray_tooltip(std::string_view tip_text);
 
-/// メインスレッドでタスクトレイを作成し、終了までメッセージループを実行する
+/// トレイを作成してメッセージループを実行
 int run_tray_loop(std::function<void(TrayCommand)> on_command);
 
 } // namespace mp
