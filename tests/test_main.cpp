@@ -7,101 +7,105 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 namespace {
 
 int g_failed = 0;
 
-#define CHECK(expr)                                                                         \
-    do {                                                                                    \
-        if (!(expr)) {                                                                      \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #expr);          \
-            ++g_failed;                                                                     \
-        }                                                                                   \
+#define CHECK(expr)                                                                \
+    do {                                                                           \
+        if (!(expr)) {                                                             \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #expr); \
+            ++g_failed;                                                            \
+        }                                                                          \
     } while (false)
 
+// JSON パース・シリアライズとサロゲートペアの検証
 void test_json_roundtrip_and_unicode() {
     auto parsed = mp::parse_json(R"({"title":"定例 \u30C6\u30B9\u30C8 \uD83D\uDE80","n":42,"ok":true,"arr":[1,2]})");
     CHECK(parsed.has_value());
     CHECK(parsed->get_string("title") == "定例 テスト 🚀");
     CHECK(parsed->get_u32("n", 0) == 42);
-    CHECK(parsed->get_bool("ok", false) == true);
+    CHECK(parsed->get_bool("ok", false));
     CHECK(parsed->find("arr")->as_array()->size() == 2);
 
-    const std::string dumped = mp::dump_json(*parsed, 2);
-    auto reparsed = mp::parse_json(dumped);
+    auto reparsed = mp::parse_json(mp::dump_json(*parsed, 2));
     CHECK(reparsed.has_value());
     CHECK(reparsed->get_string("title") == "定例 テスト 🚀");
+    CHECK(!mp::parse_json("01").has_value());
+    CHECK(!mp::parse_json("1.").has_value());
 }
 
+// 設定の既定値と JSON 往復変換の検証
 void test_config_default_and_roundtrip() {
     const mp::AppConfig def;
     CHECK(def.client_id.empty());
-    CHECK(def.meeting_enabled);
-    CHECK(def.event_enabled);
+    CHECK(def.meeting.enabled && def.event.enabled);
 
-    const auto mr = def.rule_for(true);
+    const auto& mr = def.rule_for(true);
     CHECK(mr.enabled && mr.minutes_before == 1 && mr.sound_type == "calendar" && mr.sound_volume == 200);
 
     mp::AppConfig orig;
     orig.client_id = "id";
     orig.client_secret = "sec";
-    orig.meeting_enabled = true;
-    orig.notify_minutes_before = 3;
-    orig.sound_type = "alarm";
-    orig.sound_volume = 300;
-    orig.event_enabled = false;
-    orig.event_notify_minutes_before = 5;
-    orig.event_sound_type = "chimes";
-    orig.event_sound_volume = 150;
     orig.accounts.push_back({"test@domain.com", "token"});
+    orig.meeting = {true, 3, "alarm", 300};
+    orig.event = {false, 5, "chimes", 150};
 
     auto parsed = mp::parse_json(mp::dump_json(orig.to_json(), 2));
     CHECK(parsed.has_value());
-    const mp::AppConfig restored = mp::AppConfig::from_json(*parsed);
-    CHECK(restored == orig);
+    CHECK(mp::AppConfig::from_json(*parsed) == orig);
 }
 
+// 各会議サービスの URL 抽出検証
 void test_extract_meeting_urls() {
     {
         auto [url, s] = mp::extract_meeting_url("参加URL: https://meet.google.com/abc-defg-hij", "");
-        CHECK(url == "https://meet.google.com/abc-defg-hij");
-        CHECK(std::string_view(s) == "Meet");
+        CHECK(url == "https://meet.google.com/abc-defg-hij" && std::string_view(s) == "Meet");
     }
     {
         auto [url, s] = mp::extract_meeting_url("", "https://zoom.us/j/12345678?pwd=abcdef");
-        CHECK(url == "https://zoom.us/j/12345678?pwd=abcdef");
-        CHECK(std::string_view(s) == "Zoom");
+        CHECK(url == "https://zoom.us/j/12345678?pwd=abcdef" && std::string_view(s) == "Zoom");
     }
     {
         auto [url, s] = mp::extract_meeting_url("Teams会議: https://teams.microsoft.com/l/meetup-join/123-456", "");
-        CHECK(url == "https://teams.microsoft.com/l/meetup-join/123-456");
-        CHECK(std::string_view(s) == "Teams");
+        CHECK(url == "https://teams.microsoft.com/l/meetup-join/123-456" && std::string_view(s) == "Teams");
     }
     {
         auto [url, s] = mp::extract_meeting_url("Webex: https://company.webex.com/meet/myroom", "");
-        CHECK(url == "https://company.webex.com/meet/myroom");
-        CHECK(std::string_view(s) == "Webex");
+        CHECK(url == "https://company.webex.com/meet/myroom" && std::string_view(s) == "Webex");
     }
     {
         auto [url, s] = mp::extract_meeting_url("定例ランチ会議", "会議室A");
-        CHECK(url.empty());
-        CHECK(std::string_view(s) == "予定");
+        CHECK(url.empty() && std::string_view(s) == "予定");
     }
     {
-        auto [url, s] = mp::extract_meeting_url(
-            "別のURL https://zoom.us/j/99999999", "", "https://meet.google.com/xyz-uvwx-rst");
-        CHECK(url == "https://meet.google.com/xyz-uvwx-rst");
-        CHECK(std::string_view(s) == "Meet");
+        auto [url, s] = mp::extract_meeting_url("別 https://zoom.us/j/99999999", "", "https://meet.google.com/xyz-uvwx-rst");
+        CHECK(url == "https://meet.google.com/xyz-uvwx-rst" && std::string_view(s) == "Meet");
     }
 }
 
-void test_rfc3339_and_url_codec() {
-    auto t1 = mp::parse_rfc3339("1970-01-01T00:00:00Z");
-    CHECK(t1.has_value() && *t1 == 0);
+// 参加拒否・キャンセル済みイベント判定の検証
+void test_declined_event_filter() {
+    auto declined = mp::parse_json(R"({"status":"confirmed","attendees":[{"self":false,"responseStatus":"accepted"},{"self":true,"responseStatus":"declined"}]})");
+    auto accepted = mp::parse_json(R"({"status":"confirmed","attendees":[{"self":true,"responseStatus":"accepted"}]})");
+    auto other_declined = mp::parse_json(R"({"status":"confirmed","attendees":[{"self":false,"responseStatus":"declined"},{"self":true,"responseStatus":"needsAction"}]})");
+    auto solo = mp::parse_json(R"({"status":"confirmed"})");
+    auto cancelled = mp::parse_json(R"({"status":"cancelled"})");
 
-    auto t2 = mp::parse_rfc3339("1970-01-01T09:00:00+09:00");
-    CHECK(t2.has_value() && *t2 == 0);
+    CHECK(declined && mp::is_declined_event(*declined));
+    CHECK(accepted && !mp::is_declined_event(*accepted));
+    CHECK(other_declined && !mp::is_declined_event(*other_declined));
+    CHECK(solo && !mp::is_declined_event(*solo));
+    CHECK(cancelled && mp::is_declined_event(*cancelled));
+}
+
+// RFC3339 日時変換と URL エンコードの検証
+void test_rfc3339_and_url_codec() {
+    CHECK(mp::parse_rfc3339("1970-01-01T00:00:00Z") == 0);
+    CHECK(mp::parse_rfc3339("1970-01-01T09:00:00+09:00") == 0);
+    CHECK(!mp::parse_rfc3339("2026-02-30T00:00:00Z").has_value());
 
     auto t3 = mp::parse_rfc3339("2026-12-14T15:30:00.123+09:00");
     auto t4 = mp::parse_rfc3339("2026-12-14T06:30:00Z");
@@ -109,19 +113,16 @@ void test_rfc3339_and_url_codec() {
     CHECK(mp::format_utc_rfc3339(*t4) == "2026-12-14T06:30:00Z");
 
     const auto [ws, we] = mp::compute_sync_window(*t4);
-    CHECK(ws % (3 * 3600) == 0);
-    CHECK(ws <= *t4 && *t4 < ws + 3 * 3600);
-    CHECK(we - ws == 6 * 3600);
+    CHECK(ws % (3 * 3600) == 0 && ws <= *t4 && *t4 < ws + 3 * 3600 && we - ws == 6 * 3600);
 
     CHECK(mp::truncate_utf8("あいうえお", 7) == "あい");
     CHECK(mp::fnv1a_64("event-1") != mp::fnv1a_64("event-2"));
-
     CHECK(mp::url_decode(mp::url_encode("a+b=c&d 日本語")) == "a+b=c&d 日本語");
 }
 
+// トースト XML 構築と通知補助関数の検証
 void test_notification_helpers() {
-    CHECK(mp::escape_xml("Tom & Jerry") == "Tom &amp; Jerry");
-    CHECK(mp::escape_xml("<meeting>") == "&lt;meeting&gt;");
+    CHECK(mp::escape_xml("Tom & <Jerry>") == "Tom &amp; &lt;Jerry&gt;");
     CHECK(mp::resolve_sound_file("silent").empty());
     CHECK(mp::resolve_sound_file("chimes") == "chimes.wav");
     CHECK(mp::resolve_sound_file("calendar") == "Windows Notify Calendar.wav");
@@ -139,6 +140,7 @@ void test_notification_helpers() {
     CHECK(xml2.find("<action content=") == std::string::npos);
 }
 
+// WAV 音量ブーストの検証
 void test_wav_boost() {
     std::vector<uint8_t> wav = {
         'R','I','F','F', 36,0,0,0, 'W','A','V','E',
@@ -148,7 +150,8 @@ void test_wav_boost() {
         0x30,0xF8, // -2000
     };
     mp::boost_wav_in_place(wav, 200);
-    const int16_t s2 = static_cast<int16_t>(static_cast<uint16_t>(wav[46]) | (static_cast<uint16_t>(wav[47]) << 8));
+    int16_t s2 = 0;
+    std::memcpy(&s2, wav.data() + 46, sizeof(s2));
     CHECK(std::abs(static_cast<int>(s2)) == 31000);
 }
 
@@ -158,6 +161,7 @@ int main() {
     test_json_roundtrip_and_unicode();
     test_config_default_and_roundtrip();
     test_extract_meeting_urls();
+    test_declined_event_filter();
     test_rfc3339_and_url_codec();
     test_notification_helpers();
     test_wav_boost();

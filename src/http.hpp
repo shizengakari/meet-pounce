@@ -1,21 +1,21 @@
 #pragma once
 
+#include <initializer_list>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace mp {
 
-/// WinHTTP レスポンス情報
+// WinHTTP レスポンス情報
 struct HttpResponse {
     int status = 0;
     std::string body;
     std::string etag;
 };
 
-/// WinHTTP による HTTPS クライアント
+// WinHTTP による HTTPS クライアント
 class HttpClient {
 public:
     HttpClient();
@@ -24,16 +24,16 @@ public:
     HttpClient(const HttpClient&) = delete;
     HttpClient& operator=(const HttpClient&) = delete;
 
-    /// Bearer 認証付き GET 送信
+    // Bearer 認証付き GET 送信
     std::optional<HttpResponse> get(
         std::string_view url,
         std::string_view bearer_token,
         std::string_view if_none_match = {}) const;
 
-    /// フォーム形式で POST 送信
+    // フォーム形式で POST 送信
     std::optional<HttpResponse> post_form(
         std::string_view url,
-        const std::vector<std::pair<std::string_view, std::string_view>>& params) const;
+        std::initializer_list<std::pair<std::string_view, std::string_view>> params) const;
 
 private:
     std::optional<HttpResponse> request(

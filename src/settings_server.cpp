@@ -24,66 +24,50 @@ constexpr int kCloseGraceTimeoutMs = 1500;
 
 std::atomic<bool> g_server_running{false};
 
-/// 既定ブラウザで URL を開く
+// 既定ブラウザで URL を開く
 void open_browser(std::string_view url) {
     const std::wstring wurl = to_wide(url);
     ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-/// Winsock2 の RAII ラッパー
-class WsaScope {
-public:
+// Winsock2 の RAII ラッパー
+struct WsaScope {
+    bool ok = false;
     WsaScope() {
         WSADATA wsa{};
-        ok_ = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+        ok = (WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
     }
-    ~WsaScope() {
-        if (ok_) WSACleanup();
-    }
-    bool ok() const noexcept { return ok_; }
-
-private:
-    bool ok_ = false;
+    ~WsaScope() { if (ok) WSACleanup(); }
 };
 
-/// SOCKET の RAII ラッパー
-class ScopedSocket {
-public:
-    explicit ScopedSocket(SOCKET s = INVALID_SOCKET) : sock_(s) {}
-    ~ScopedSocket() {
-        if (sock_ != INVALID_SOCKET) closesocket(sock_);
-    }
-
+// SOCKET の RAII ラッパー
+struct ScopedSocket {
+    SOCKET s = INVALID_SOCKET;
+    explicit ScopedSocket(SOCKET sock = INVALID_SOCKET) : s(sock) {}
+    ~ScopedSocket() { if (s != INVALID_SOCKET) closesocket(s); }
     ScopedSocket(const ScopedSocket&) = delete;
     ScopedSocket& operator=(const ScopedSocket&) = delete;
-
-    SOCKET get() const noexcept { return sock_; }
-    explicit operator bool() const noexcept { return sock_ != INVALID_SOCKET; }
-
-private:
-    SOCKET sock_ = INVALID_SOCKET;
+    explicit operator bool() const noexcept { return s != INVALID_SOCKET; }
 };
 
-/// 前後の空白を除去
+// 前後の空白を除去
 std::string trim(std::string_view s) {
-    size_t b = 0;
-    while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) ++b;
-    size_t e = s.size();
-    while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) --e;
-    return std::string(s.substr(b, e - b));
+    const auto b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string_view::npos) return {};
+    const auto e = s.find_last_not_of(" \t\r\n");
+    return std::string(s.substr(b, e - b + 1));
 }
 
-/// クエリ文字列を分解
+// クエリ文字列をキー・値マップへ分解
 std::unordered_map<std::string, std::string> parse_query(std::string_view q) {
     std::unordered_map<std::string, std::string> map;
     while (!q.empty()) {
         const size_t amp = q.find('&');
-        const std::string_view pair = (amp == std::string_view::npos) ? q : q.substr(0, amp);
+        const std::string_view pair = q.substr(0, amp);
         if (!pair.empty()) {
             const size_t eq = pair.find('=');
-            const std::string_view k = (eq == std::string_view::npos) ? pair : pair.substr(0, eq);
             const std::string_view v = (eq == std::string_view::npos) ? std::string_view{} : pair.substr(eq + 1);
-            map[url_decode(k)] = url_decode(v);
+            map[url_decode(pair.substr(0, eq))] = url_decode(v);
         }
         if (amp == std::string_view::npos) break;
         q.remove_prefix(amp + 1);
@@ -91,36 +75,28 @@ std::unordered_map<std::string, std::string> parse_query(std::string_view q) {
     return map;
 }
 
-/// 範囲制限付きで整数パース
+// 範囲制限・既定値付きで整数をパース
 template <typename T>
-std::optional<T> parse_clamped_int(std::string_view s, T min_v, T max_v) {
+T parse_int_or(std::optional<std::string_view> s, T min_v, T max_v, T fallback) noexcept {
     T val = 0;
-    const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
-    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
-    return std::clamp(val, min_v, max_v);
+    if (!s) return fallback;
+    const auto [ptr, ec] = std::from_chars(s->data(), s->data() + s->size(), val);
+    return (ec == std::errc{} && ptr == s->data() + s->size()) ? std::clamp(val, min_v, max_v) : fallback;
 }
 
-/// 全バイトをソケットへ送信
-void send_all(SOCKET sock, std::string_view data) {
-    size_t sent = 0;
-    while (sent < data.size()) {
-        const int n = send(sock, data.data() + sent, static_cast<int>(data.size() - sent), 0);
+// HTTP 200 レスポンスを送信
+void send_http(SOCKET sock, std::string_view content_type, std::string_view body) {
+    const std::string res = "HTTP/1.1 200 OK\r\nContent-Type: " + std::string(content_type) +
+                            "\r\nContent-Length: " + std::to_string(body.size()) +
+                            "\r\nConnection: close\r\n\r\n" + std::string(body);
+    for (size_t sent = 0; sent < res.size();) {
+        const int n = send(sock, res.data() + sent, static_cast<int>(res.size() - sent), 0);
         if (n <= 0) break;
         sent += static_cast<size_t>(n);
     }
 }
 
-/// HTTP 200 レスポンスを送信
-void send_http(SOCKET sock, std::string_view content_type, std::string_view body) {
-    std::string header = "HTTP/1.1 200 OK\r\nContent-Type: ";
-    header += content_type;
-    header += "\r\nContent-Length: " + std::to_string(body.size());
-    header += "\r\nConnection: close\r\n\r\n";
-    send_all(sock, header);
-    send_all(sock, body);
-}
-
-/// OAuth コードをトークンとメールへ交換
+// OAuth 認可コードをトークンとメールアドレスへ交換
 bool exchange_oauth_code(std::string_view code, AppConfig& cfg) {
     const std::string redirect_uri = "http://127.0.0.1:" + std::to_string(kSettingsPort) + "/oauth-callback";
     HttpClient client;
@@ -136,194 +112,212 @@ bool exchange_oauth_code(std::string_view code, AppConfig& cfg) {
     auto tjson = parse_json(tres->body);
     if (!tjson) return false;
     std::string rt = tjson->get_string("refresh_token");
-    std::string at = tjson->get_string("access_token");
+    const std::string at = tjson->get_string("access_token");
     if (rt.empty() || at.empty()) return false;
 
     auto ures = client.get("https://www.googleapis.com/oauth2/v2/userinfo", at);
     if (!ures || ures->status < 200 || ures->status >= 300) return false;
 
     auto ujson = parse_json(ures->body);
-    if (!ujson) return false;
-    std::string email = ujson->get_string("email");
+    std::string email = ujson ? ujson->get_string("email") : std::string{};
     if (email.empty()) return false;
 
     cfg.add_or_update_account(std::move(email), std::move(rt));
     return true;
 }
 
-/// 通知ルールカードの HTML を生成
-std::string render_notify_card(
-    std::string_view title,
-    std::string_view enable_name,
-    bool enabled,
-    std::string_view mins_name,
-    uint32_t mins_val,
-    std::string_view sound_name,
-    std::string_view sound_val,
-    std::string_view vol_name,
-    uint32_t vol_val,
-    std::string_view kind) {
+// 通知ルールセクションの HTML を生成
+std::string render_rule_section(std::string_view title, std::string_view pfx, const NotifyRule& rule) {
     static constexpr std::pair<const char*, const char*> kSounds[] = {
         {"calendar", "カレンダー通知音"},
         {"chimes", "チャイム音"},
         {"ring", "着信音"},
         {"alarm", "アラーム音"},
-        {"generic", "Windows標準通知音"},
+        {"generic", "Windows 標準通知音"},
         {"silent", "無音"},
     };
 
+    const std::string p(pfx);
     std::string opts;
     for (const auto& [val, label] : kSounds) {
-        opts += "<option value=\"";
-        opts += val;
-        opts += (sound_val == val) ? "\" selected>" : "\">";
-        opts += label;
-        opts += "</option>";
+        opts += std::string("<option value=\"") + val + (rule.sound_type == val ? "\" selected>" : "\">") + label + "</option>";
     }
 
-    std::string html;
-    html.reserve(1024);
-    html += "<div class=\"card\"><div class=\"row\" style=\"margin-bottom:14px;\"><span class=\"card-title\" style=\"margin:0;\">";
-    html += title;
-    html += "</span><label class=\"checkbox-label\" style=\"color:#60A5FA;font-weight:600;\"><input type=\"checkbox\" name=\"";
-    html += enable_name;
-    html += "\" value=\"1\" ";
-    html += enabled ? "checked" : "";
-    html += "><span>通知 ON</span></label></div><div class=\"grid-2\"><div class=\"field\"><label>通知タイミング <span class=\"hint\">(0〜120)</span></label><div class=\"input-unit\"><input type=\"number\" id=\"";
-    html += mins_name;
-    html += "\" name=\"";
-    html += mins_name;
-    html += "\" value=\"" + std::to_string(mins_val) + "\" min=\"0\" max=\"120\" required><span>分前</span></div></div><div class=\"field\"><label>音量ブースト <span class=\"hint\">(0〜500%)</span></label><div class=\"input-unit\"><input type=\"number\" id=\"";
-    html += vol_name;
-    html += "\" name=\"";
-    html += vol_name;
-    html += "\" value=\"" + std::to_string(vol_val) + "\" min=\"0\" max=\"500\" required><span>%</span></div></div></div><div class=\"field\" style=\"margin-top:12px;\"><div class=\"row\" style=\"margin-bottom:6px;\"><label style=\"margin:0;\">通知サウンド</label><button type=\"button\" class=\"btn-secondary\" onclick=\"testSound('";
-    html += sound_name;
-    html += "','";
-    html += vol_name;
-    html += "','";
-    html += mins_name;
-    html += "','";
-    html += kind;
-    html += "')\" style=\"padding:3px 10px;font-size:12px;\">試聴テスト</button></div><select id=\"";
-    html += sound_name;
-    html += "\" name=\"";
-    html += sound_name;
-    html += "\">";
-    html += opts;
-    html += "</select></div></div>";
-    return html;
+    return "<section class=\"sec\">"
+           "<div class=\"sec-head\"><h2>" + std::string(title) + "</h2>"
+           "<label class=\"check\"><input type=\"checkbox\" name=\"" + p + "_enabled\" value=\"1\"" +
+           (rule.enabled ? " checked" : "") + ">通知する</label></div>"
+           "<div class=\"grid\">"
+           "<div class=\"field\"><label for=\"" + p + "_mins\">通知タイミング</label>"
+           "<div class=\"unit\"><input type=\"number\" id=\"" + p + "_mins\" name=\"" + p + "_mins\" value=\"" +
+           std::to_string(rule.minutes_before) + "\" min=\"0\" max=\"120\" required><span>分前</span></div></div>"
+           "<div class=\"field\"><label for=\"" + p + "_vol\">音量 (0〜500%)</label>"
+           "<div class=\"unit\"><input type=\"number\" id=\"" + p + "_vol\" name=\"" + p + "_vol\" value=\"" +
+           std::to_string(rule.sound_volume) + "\" min=\"0\" max=\"500\" required><span>%</span></div></div>"
+           "</div>"
+           "<div class=\"field\"><label for=\"" + p + "_sound\">通知サウンド</label>"
+           "<div class=\"sound-row\"><select id=\"" + p + "_sound\" name=\"" + p + "_sound\">" + opts + "</select>"
+           "<button type=\"button\" class=\"btn\" onclick=\"testSound('" + p + "')\">テスト</button></div></div>"
+           "</section>";
 }
 
-/// 設定画面の HTML を生成
+// 設定画面全体の HTML を生成
 std::string render_settings_html(const AppConfig& cfg, bool startup_enabled) {
-    std::string acc_rows;
+    std::string acc_html;
     if (cfg.accounts.empty()) {
-        acc_rows = "<p style='color:#64748B;font-size:13px;margin:4px 0 10px 0;'>連携アカウントはありません</p>";
+        acc_html = "<p class=\"muted\">連携されているアカウントはありません</p>";
     } else {
+        acc_html = "<div class=\"acc-list\">";
         for (const auto& acc : cfg.accounts) {
-            const std::string email_esc = escape_xml(acc.email);
-            acc_rows += "<div class=\"row\" style=\"margin-bottom:8px;\"><span style=\"font-size:13.5px;color:#F8FAFC;\">";
-            acc_rows += email_esc;
-            acc_rows += "</span><button type=\"button\" data-email=\"";
-            acc_rows += email_esc;
-            acc_rows += "\" onclick=\"removeAccount(this.dataset.email)\" class=\"btn-danger\" style=\"padding:4px 10px;font-size:12px;cursor:pointer;font-family:inherit;\">解除</button></div>";
+            const std::string esc = escape_xml(acc.email);
+            acc_html += "<div class=\"acc-row\"><span>" + esc + "</span>"
+                        "<button type=\"button\" class=\"btn btn-sm\" data-email=\"" + esc +
+                        "\" onclick=\"removeAccount(this.dataset.email)\">解除</button></div>";
         }
+        acc_html += "</div>";
     }
 
-    const std::string meeting_card = render_notify_card(
-        "オンライン会議 (Meet / Zoom / Teams 等)", "meeting_enabled", cfg.meeting_enabled,
-        "notify_minutes", cfg.notify_minutes_before, "sound_type", cfg.sound_type,
-        "sound_volume", cfg.sound_volume, "meeting");
-
-    const std::string event_card = render_notify_card(
-        "通常の予定 (URLなし)", "event_enabled", cfg.event_enabled,
-        "event_notify_minutes", cfg.event_notify_minutes_before, "event_sound_type", cfg.event_sound_type,
-        "event_sound_volume", cfg.event_sound_volume, "event");
-
     std::string html;
-    html.reserve(6144);
+    html.reserve(5120);
     html += R"HTML(<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Meet Pounce 設定</title>
 <style>
-  body { background:#0B0F17; color:#F8FAFC; font-family:'Segoe UI','BIZ UDPGothic','Yu Gothic UI',Meiryo,sans-serif; display:flex; justify-content:center; padding:36px 16px; margin:0; line-height:1.5; }
-  .container { width:100%; max-width:500px; }
-  .title { font-size:17px; font-weight:700; color:#F8FAFC; margin:0 0 18px 0; letter-spacing:0.4px; }
-  .card { background:#111827; border:1px solid #1E293B; border-radius:10px; padding:18px 20px; margin-bottom:14px; }
-  .card-title { font-size:13px; font-weight:700; color:#E2E8F0; }
-  .guide-box { background:#0F172A; border:1px solid #1E293B; border-radius:8px; padding:12px 14px; margin-bottom:14px; }
-  .guide-steps { margin:0; padding-left:18px; font-size:12.5px; color:#CBD5E1; line-height:1.65; }
-  .guide-steps li { margin-bottom:3px; }
-  .guide-link { color:#38BDF8; font-weight:600; text-decoration:none; }
-  .guide-link:hover { text-decoration:underline; }
-  .grid-2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
-  .field { margin-bottom:12px; }
-  .field:last-child { margin-bottom:0; }
-  .field label { display:block; font-size:12.5px; color:#CBD5E1; margin-bottom:6px; font-weight:500; }
-  .hint { color:#64748B; font-size:11.5px; font-weight:400; }
-  input[type="text"], input[type="number"], select { width:100%; box-sizing:border-box; background:#0B0F17; border:1px solid #1F2937; color:#F8FAFC; padding:8px 12px; border-radius:6px; font-size:13.5px; font-family:inherit; outline:none; }
-  input[type="text"]:focus, input[type="number"]:focus, select:focus { border-color:#3B82F6; }
-  .input-unit { display:flex; align-items:center; background:#0B0F17; border:1px solid #1F2937; border-radius:6px; padding-right:10px; }
-  .input-unit:focus-within { border-color:#3B82F6; }
-  .input-unit input { border:none; background:transparent; padding-right:4px; }
-  .input-unit span { color:#94A3B8; font-size:12.5px; white-space:nowrap; user-select:none; }
-  .row { display:flex; justify-content:space-between; align-items:center; }
-  .btn { background:#2563EB; color:#FFFFFF; border:none; border-radius:8px; padding:11px 16px; font-size:14px; font-weight:600; font-family:inherit; cursor:pointer; width:100%; }
-  .btn:hover { background:#1D4ED8; }
-  .btn-secondary { background:#1E293B; color:#E2E8F0; padding:6px 12px; font-size:12.5px; border-radius:6px; text-decoration:none; border:1px solid #334155; display:inline-block; cursor:pointer; font-family:inherit; }
-  .btn-secondary:hover { background:#334155; }
-  .btn-danger { background:#7F1D1D; color:#FCA5A5; border-radius:5px; border:none; }
-  .btn-danger:hover { background:#991B1B; }
-  .checkbox-label { display:flex; align-items:center; gap:7px; font-size:13px; color:#E2E8F0; cursor:pointer; user-select:none; }
+  :root {
+    --bg: #ffffff;
+    --text: #111827;
+    --sub: #4b5563;
+    --line: #e5e7eb;
+    --border: #d1d5db;
+    --accent: #2563eb;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 36px 20px 48px;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', 'Yu Gothic UI', Meiryo, sans-serif;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .wrap { max-width: 460px; margin: 0 auto; }
+  h1 { font-size: 20px; font-weight: 700; margin: 0 0 16px; letter-spacing: -0.01em; }
+  h2 { font-size: 15px; font-weight: 600; margin: 0; }
+  .sec { padding: 20px 0; border-top: 1px solid var(--line); }
+  .sec-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+  .steps { margin: 10px 0 16px; padding-left: 20px; color: var(--sub); font-size: 13px; line-height: 1.65; }
+  .steps a { color: var(--accent); text-decoration: none; }
+  .steps a:hover { text-decoration: underline; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .field { margin-bottom: 12px; }
+  .field:last-child { margin-bottom: 0; }
+  .field label { display: block; font-size: 13px; color: var(--sub); margin-bottom: 4px; }
+  input[type="text"], input[type="number"], select {
+    width: 100%;
+    height: 36px;
+    padding: 0 10px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font: inherit;
+    font-variant-numeric: tabular-nums;
+    outline: none;
+  }
+  input[type="text"]:focus, input[type="number"]:focus, select:focus, .unit:focus-within {
+    border-color: var(--accent);
+  }
+  .unit {
+    display: flex;
+    align-items: center;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding-right: 10px;
+  }
+  .unit input[type="number"] { border: none; height: 34px; padding-right: 6px; }
+  .unit span { color: var(--sub); font-size: 13px; white-space: nowrap; }
+  .sound-row { display: flex; gap: 8px; }
+  .sound-row select { flex: 1; }
+  .acc-list { margin-bottom: 10px; }
+  .acc-row { display: flex; justify-content: space-between; align-items: center; padding: 6px 0; }
+  .muted { color: var(--sub); font-size: 13px; margin: 4px 0 10px; }
+  .check { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+  .check input { accent-color: var(--accent); width: 15px; height: 15px; margin: 0; }
+  .btn {
+    height: 36px;
+    padding: 0 12px;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font: inherit;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn:hover { background: #f9fafb; }
+  .btn-sm { height: 28px; padding: 0 10px; font-size: 13px; color: var(--sub); }
+  .btn-sm:hover { color: #dc2626; border-color: #fca5a5; background: #fef2f2; }
+  .btn-primary {
+    width: 100%;
+    height: 40px;
+    margin-top: 4px;
+    background: var(--accent);
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-primary:hover { background: #1d4ed8; }
+  @media (max-width: 440px) { .grid { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
-<div class="container">
-  <div class="title">Meet Pounce 設定</div>
+<main class="wrap">
+  <h1>Meet Pounce 設定</h1>
   <form onsubmit="saveSettings(event)">
-    <div class="card">
-      <div class="card-title" style="margin-bottom:10px;">Google カレンダー連携</div>
-      <div class="guide-box">
-        <ol class="guide-steps">
-          <li><a href="https://console.cloud.google.com/apis/credentials" target="_blank" class="guide-link">Google Cloud ↗</a> でプロジェクトを作成し、<strong>Google Calendar API</strong> を有効化</li>
-          <li>「認証情報を作成」→「OAuth クライアント ID」（種類: <strong>デスクトップ アプリ</strong>）を作成</li>
-          <li>発行された Client ID と Client Secret を下に入力</li>
-        </ol>
-      </div>
+    <section class="sec">
+      <h2>Google カレンダー連携</h2>
+      <ol class="steps">
+        <li><a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noopener">Google Cloud Console</a> でプロジェクトを作成し、Google Calendar API を有効化</li>
+        <li>「認証情報を作成」から OAuth クライアント ID（デスクトップ アプリ）を作成</li>
+        <li>発行された Client ID と Client Secret を入力してアカウントを追加</li>
+      </ol>
       <div class="field">
-        <label>Client ID</label>
+        <label for="client_id">Client ID</label>
         <input type="text" id="client_id" name="client_id" value=")HTML";
     html += escape_xml(cfg.client_id);
     html += R"HTML(" placeholder="xxxx.apps.googleusercontent.com" required>
       </div>
       <div class="field">
-        <label>Client Secret</label>
+        <label for="client_secret">Client Secret</label>
         <input type="text" id="client_secret" name="client_secret" value=")HTML";
     html += escape_xml(cfg.client_secret);
     html += R"HTML(" placeholder="GOCSPX-xxxx" required>
       </div>
-      <div style="margin-top:14px;padding-top:12px;border-top:1px solid #1E293B;">
-        <label style="display:block;font-size:12.5px;color:#CBD5E1;margin-bottom:6px;font-weight:500;">連携済みアカウント</label>)HTML";
-    html += acc_rows;
-    html += R"HTML(<button type="button" onclick="addAccount()" class="btn-secondary">+ Google アカウントを追加</button>
+      <div class="field">
+        <label>連携アカウント</label>)HTML";
+    html += acc_html;
+    html += R"HTML(<button type="button" class="btn" onclick="addAccount()">Google アカウントを追加</button>
       </div>
-    </div>)HTML";
-    html += meeting_card;
-    html += event_card;
-    html += R"HTML(<div class="card">
-      <label class="checkbox-label">
-        <input type="checkbox" name="startup" value="1" )HTML";
-    html += startup_enabled ? "checked" : "";
-    html += R"HTML(>
-        <span>Windows 起動時に自動起動する</span>
+    </section>)HTML";
+    html += render_rule_section("オンライン会議 (Meet / Zoom / Teams / Webex)", "m", cfg.meeting);
+    html += render_rule_section("通常の予定", "e", cfg.event);
+    html += R"HTML(<section class="sec">
+      <label class="check">
+        <input type="checkbox" name="startup" value="1")HTML";
+    html += startup_enabled ? " checked" : "";
+    html += R"HTML(>Windows 起動時に自動起動する
       </label>
-    </div>
-    <button type="submit" id="save_btn" class="btn">設定を保存</button>
+    </section>
+    <button type="submit" id="save_btn" class="btn-primary">設定を保存</button>
   </form>
-</div>
+</main>
 <script>
 let reloading = false;
 window.addEventListener('pagehide', () => { if (!reloading) navigator.sendBeacon('/close'); });
@@ -340,16 +334,19 @@ async function removeAccount(email) {
 async function saveSettings(e) {
   e.preventDefault();
   reloading = true;
-  const q = new URLSearchParams(new FormData(e.target)).toString();
-  await fetch('/save?' + q);
+  await fetch('/save?' + new URLSearchParams(new FormData(e.target)));
+  document.getElementById('save_btn').textContent = '保存しました';
   window.open('', '_self').close();
   window.close();
 }
-function testSound(soundId, volId, minsId, kind) {
-  const sound = document.getElementById(soundId).value;
-  const vol = document.getElementById(volId).value;
-  const mins = document.getElementById(minsId).value;
-  fetch('/test-sound?sound=' + sound + '&volume=' + vol + '&mins=' + mins + '&kind=' + kind);
+function testSound(p) {
+  const q = new URLSearchParams({
+    sound: document.getElementById(p + '_sound').value,
+    volume: document.getElementById(p + '_vol').value,
+    mins: document.getElementById(p + '_mins').value,
+    kind: p === 'e' ? 'event' : 'meeting',
+  });
+  fetch('/test-sound?' + q);
 }
 </script>
 </body>
@@ -357,120 +354,109 @@ function testSound(soundId, volId, minsId, kind) {
     return html;
 }
 
-/// 1 リクエストを処理し終了要否を返す
+// 1 リクエストを処理しサーバー終了要否を返す
 bool handle_request(SOCKET client, int& timeout_ms) {
     char buf[4096];
     const int n = recv(client, buf, sizeof(buf), 0);
     if (n <= 0) return false;
 
     const std::string_view req(buf, static_cast<size_t>(n));
-    const size_t eol = req.find("\r\n");
-    const std::string_view line = (eol == std::string_view::npos) ? req : req.substr(0, eol);
-
+    const std::string_view line = req.substr(0, req.find("\r\n"));
     const size_t sp1 = line.find(' ');
-    if (sp1 == std::string_view::npos) return false;
-    const size_t sp2 = line.find(' ', sp1 + 1);
+    const size_t sp2 = (sp1 == std::string_view::npos) ? std::string_view::npos : line.find(' ', sp1 + 1);
     if (sp2 == std::string_view::npos) return false;
 
     const std::string_view target = line.substr(sp1 + 1, sp2 - sp1 - 1);
     const size_t qpos = target.find('?');
-    const std::string_view path = (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
-    const auto query = parse_query((qpos == std::string_view::npos) ? std::string_view{} : target.substr(qpos + 1));
+    const std::string_view path = target.substr(0, qpos);
+    const auto query = parse_query(qpos == std::string_view::npos ? std::string_view{} : target.substr(qpos + 1));
 
-    auto qget = [&](const char* key) -> std::optional<std::string_view> {
+    auto qget = [&](const std::string& key) -> std::optional<std::string_view> {
         if (auto it = query.find(key); it != query.end()) return it->second;
         return std::nullopt;
     };
 
     if (path == "/") {
-        const AppConfig cfg = AppConfig::load();
-        send_http(client, "text/html; charset=utf-8", render_settings_html(cfg, is_startup_enabled()));
-    } else if (path == "/save") {
-        const AppConfig orig_cfg = AppConfig::load();
-        AppConfig cfg = orig_cfg;
+        send_http(client, "text/html; charset=utf-8", render_settings_html(AppConfig::load(), is_startup_enabled()));
+        return false;
+    }
+
+    if (path == "/save") {
+        const AppConfig orig = AppConfig::load();
+        AppConfig cfg = orig;
         if (auto v = qget("client_id")) cfg.client_id = trim(*v);
         if (auto v = qget("client_secret")) cfg.client_secret = trim(*v);
 
-        cfg.meeting_enabled = (qget("meeting_enabled") == std::optional<std::string_view>("1"));
-        if (auto v = qget("notify_minutes")) {
-            if (auto m = parse_clamped_int<uint32_t>(*v, 0, 120)) cfg.notify_minutes_before = *m;
-        }
-        if (auto v = qget("sound_type")) cfg.sound_type = std::string(*v);
-        if (auto v = qget("sound_volume")) {
-            if (auto vol = parse_clamped_int<uint32_t>(*v, 0, 500)) cfg.sound_volume = *vol;
-        }
+        auto apply_rule = [&](const std::string& p, NotifyRule& rule) {
+            rule.enabled = (qget(p + "_enabled") == "1");
+            rule.minutes_before = parse_int_or<uint32_t>(qget(p + "_mins"), 0, 120, rule.minutes_before);
+            if (auto v = qget(p + "_sound")) rule.sound_type = std::string(*v);
+            rule.sound_volume = parse_int_or<uint32_t>(qget(p + "_vol"), 0, 500, rule.sound_volume);
+        };
+        apply_rule("m", cfg.meeting);
+        apply_rule("e", cfg.event);
 
-        cfg.event_enabled = (qget("event_enabled") == std::optional<std::string_view>("1"));
-        if (auto v = qget("event_notify_minutes")) {
-            if (auto m = parse_clamped_int<uint32_t>(*v, 0, 120)) cfg.event_notify_minutes_before = *m;
+        if (cfg != orig) cfg.save();
+        if (const bool startup = (qget("startup") == "1"); startup != is_startup_enabled()) {
+            set_startup(startup);
         }
-        if (auto v = qget("event_sound_type")) cfg.event_sound_type = std::string(*v);
-        if (auto v = qget("event_sound_volume")) {
-            if (auto vol = parse_clamped_int<uint32_t>(*v, 0, 500)) cfg.event_sound_volume = *vol;
-        }
-
-        if (cfg != orig_cfg) cfg.save();
-        const bool want_startup = (qget("startup") == std::optional<std::string_view>("1"));
-        if (want_startup != is_startup_enabled()) set_startup(want_startup);
         send_http(client, "text/plain", "OK");
         return true;
-    } else if (path == "/close") {
+    }
+
+    if (path == "/close") {
         send_http(client, "text/plain", "OK");
         timeout_ms = kCloseGraceTimeoutMs;
-    } else if (path == "/test-sound") {
+        return false;
+    }
+
+    if (path == "/test-sound") {
         const std::string_view sound = qget("sound").value_or("calendar");
-        uint32_t vol = 200;
-        if (auto v = qget("volume")) {
-            if (auto parsed = parse_clamped_int<uint32_t>(*v, 0, 500)) vol = *parsed;
-        }
-        int64_t mins = 1;
-        if (auto v = qget("mins")) {
-            if (auto parsed = parse_clamped_int<int64_t>(*v, 0, 120)) mins = *parsed;
-        }
-        const bool is_event = (qget("kind") == std::optional<std::string_view>("event"));
+        const uint32_t vol = parse_int_or<uint32_t>(qget("volume"), 0, 500, 200);
+        const int64_t mins = parse_int_or<int64_t>(qget("mins"), 0, 120, 1);
+        const bool is_event = (qget("kind") == "event");
         show_meeting_toast(
             is_event ? "テスト予定" : "テストミーティング",
             is_event ? "予定" : "Meet",
             is_event ? "" : "https://meet.google.com",
             mins, sound, vol);
         send_http(client, "text/plain", "OK");
-    } else if (path == "/add-account") {
-        const AppConfig orig_cfg = AppConfig::load();
-        AppConfig cfg = orig_cfg;
-        if (auto v = qget("client_id")) {
-            if (auto t = trim(*v); !t.empty()) cfg.client_id = std::move(t);
-        }
-        if (auto v = qget("client_secret")) {
-            if (auto t = trim(*v); !t.empty()) cfg.client_secret = std::move(t);
-        }
-        if (cfg != orig_cfg) cfg.save();
+        return false;
+    }
 
-        std::string html;
-        if (cfg.client_id.empty() || cfg.client_secret.empty()) {
-            html = "<script>alert('先にClient IDとClient Secretを入力してください。'); window.close();</script>";
-        } else {
-            html = "<script>location.replace('https://accounts.google.com/o/oauth2/v2/auth?client_id=" +
-                   url_encode(cfg.client_id) + "&redirect_uri=http://127.0.0.1:" + std::to_string(kSettingsPort) +
-                   "/oauth-callback&response_type=code&scope=https://www.googleapis.com/auth/calendar.readonly%20https://www.googleapis.com/auth/userinfo.email&access_type=offline&prompt=consent');</script>";
-        }
+    if (path == "/add-account") {
+        const AppConfig orig = AppConfig::load();
+        AppConfig cfg = orig;
+        if (auto v = qget("client_id")) if (auto t = trim(*v); !t.empty()) cfg.client_id = std::move(t);
+        if (auto v = qget("client_secret")) if (auto t = trim(*v); !t.empty()) cfg.client_secret = std::move(t);
+        if (cfg != orig) cfg.save();
+
+        const std::string html = (cfg.client_id.empty() || cfg.client_secret.empty())
+            ? "<script>alert('先に Client ID と Client Secret を入力してください。'); window.close();</script>"
+            : "<script>location.replace('https://accounts.google.com/o/oauth2/v2/auth?client_id=" +
+              url_encode(cfg.client_id) + "&redirect_uri=http://127.0.0.1:" + std::to_string(kSettingsPort) +
+              "/oauth-callback&response_type=code&scope=https://www.googleapis.com/auth/calendar.readonly%20https://www.googleapis.com/auth/userinfo.email&access_type=offline&prompt=consent');</script>";
         send_http(client, "text/html; charset=utf-8", html);
-    } else if (path == "/oauth-callback") {
+        return false;
+    }
+
+    if (path == "/oauth-callback") {
         if (auto code = qget("code")) {
             AppConfig cfg = AppConfig::load();
             exchange_oauth_code(*code, cfg);
         }
-        send_http(
-            client, "text/html; charset=utf-8",
-            "<script>if(window.opener){window.opener.reloadPage();window.close();}else{location.replace('/');}</script>");
-    } else if (path == "/remove-account") {
-        if (auto email = qget("email")) {
-            AppConfig cfg = AppConfig::load();
-            cfg.remove_account(*email);
-        }
-        send_http(client, "text/plain", "OK");
-    } else {
-        send_http(client, "text/plain", "Not Found");
+        send_http(client, "text/html; charset=utf-8",
+                  "<script>if(window.opener){window.opener.reloadPage();window.close();}else{location.replace('/');}</script>");
+        return false;
     }
+
+    if (path == "/remove-account") {
+        if (auto email = qget("email")) AppConfig::load().remove_account(*email);
+        send_http(client, "text/plain", "OK");
+        return false;
+    }
+
+    send_http(client, "text/plain", "Not Found");
     return false;
 }
 
@@ -483,27 +469,24 @@ void run_settings_server() {
         open_browser(url);
         return;
     }
-
-    struct ResetGuard {
-        ~ResetGuard() { g_server_running.store(false); }
-    } reset_guard;
+    struct ResetGuard { ~ResetGuard() { g_server_running.store(false); } } reset_guard;
 
     WsaScope wsa;
-    if (!wsa.ok()) return;
+    if (!wsa.ok) return;
 
     ScopedSocket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     if (!listener) return;
 
-    BOOL reuse = TRUE;
-    setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+    const BOOL reuse = TRUE;
+    setsockopt(listener.s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(kSettingsPort);
     inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
 
-    if (bind(listener.get(), reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
-        listen(listener.get(), SOMAXCONN) == SOCKET_ERROR) {
+    if (bind(listener.s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == SOCKET_ERROR ||
+        listen(listener.s, SOMAXCONN) == SOCKET_ERROR) {
         open_browser(url);
         return;
     }
@@ -514,22 +497,18 @@ void run_settings_server() {
     while (true) {
         fd_set read_set{};
         FD_ZERO(&read_set);
-        FD_SET(listener.get(), &read_set);
+        FD_SET(listener.s, &read_set);
 
-        timeval tv{};
-        tv.tv_sec = timeout_ms / 1000;
-        tv.tv_usec = (timeout_ms % 1000) * 1000;
-
+        timeval tv{timeout_ms / 1000, (timeout_ms % 1000) * 1000};
         if (select(0, &read_set, nullptr, nullptr, &tv) <= 0) break;
 
         timeout_ms = kDefaultTimeoutMs;
-        ScopedSocket client(accept(listener.get(), nullptr, nullptr));
+        ScopedSocket client(accept(listener.s, nullptr, nullptr));
         if (!client) continue;
 
-        DWORD recv_timeout = 5000;
-        setsockopt(client.get(), SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout), sizeof(recv_timeout));
-
-        if (handle_request(client.get(), timeout_ms)) break;
+        const DWORD recv_timeout = 5000;
+        setsockopt(client.s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&recv_timeout), sizeof(recv_timeout));
+        if (handle_request(client.s, timeout_ms)) break;
     }
 }
 

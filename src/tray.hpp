@@ -5,7 +5,7 @@
 
 namespace mp {
 
-/// タスクトレイと電源・表示イベントのコマンド
+// タスクトレイと電源・表示イベントのコマンド
 enum class TrayCommand {
     OpenSettings,
     SyncNow,
@@ -17,10 +17,8 @@ enum class TrayCommand {
     Quit,
 };
 
-/// トレイアイコンのツールチップを更新
+// トレイツールチップの更新とメッセージループ実行
 void update_tray_tooltip(std::string_view tip_text);
-
-/// トレイを作成してメッセージループを実行
 int run_tray_loop(std::function<void(TrayCommand)> on_command);
 
 } // namespace mp

@@ -11,7 +11,9 @@
 
 namespace mp {
 
-/// 抽出した会議・予定イベント
+struct JsonValue;
+
+// 抽出した会議・予定イベント
 struct MeetingEvent {
     uint64_t id_hash = 0;
     uint64_t dedup_hash = 0;
@@ -24,32 +26,26 @@ struct MeetingEvent {
     bool operator==(const MeetingEvent&) const = default;
 };
 
-/// カレンダー差分取得の結果状態
-enum class FetchStatus {
-    Error,
-    AuthError,
-    Unchanged,
-    Updated,
-};
+// カレンダー差分取得の結果状態
+enum class FetchStatus { Error, AuthError, Unchanged, Updated };
 
-/// カレンダー差分取得の結果
+// カレンダー差分取得の結果
 struct FetchResult {
     FetchStatus status = FetchStatus::Error;
     std::vector<MeetingEvent> events;
     std::string etag;
 };
 
-/// 3 時間境界へ揃えた 6 時間先読みウィンドウを算出
+// 3 時間境界に揃えた 6 時間先読みウィンドウを算出
 std::pair<int64_t, int64_t> compute_sync_window(int64_t now) noexcept;
 
-/// リフレッシュトークンからアクセストークンを取得
+// OAuth トークン更新とカレンダー予定の差分取得
 std::optional<std::string> refresh_access_token(
     const HttpClient& client,
     std::string_view client_id,
     std::string_view client_secret,
     std::string_view refresh_token);
 
-/// 指定ウィンドウ内の予定を差分取得
 FetchResult fetch_window_events(
     const HttpClient& client,
     std::string_view access_token,
@@ -57,10 +53,11 @@ FetchResult fetch_window_events(
     int64_t window_end,
     std::string_view prev_etag = {});
 
-/// URL から会議サービス短縮名を判定
-const char* detect_service(std::string_view url) noexcept;
+// キャンセル済みまたは自身が参加拒否した予定か判定
+bool is_declined_event(const JsonValue& item);
 
-/// 予定情報から会議 URL とサービス種別を抽出
+// 会議サービスの判定と URL 抽出
+const char* detect_service(std::string_view url) noexcept;
 std::pair<std::string, const char*> extract_meeting_url(
     std::string_view description,
     std::string_view location,

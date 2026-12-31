@@ -3,9 +3,9 @@
 #include "common.hpp"
 #include "config.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 #include <mutex>
 
 #include <shellapi.h>
@@ -17,11 +17,13 @@ constexpr UINT kWmTrayIcon = WM_USER + 1;
 constexpr wchar_t kTrayClassName[] = L"MeetPounceTrayClass";
 constexpr UINT kTrayIconId = 1;
 
-constexpr UINT_PTR kIdmSettings = 1001;
-constexpr UINT_PTR kIdmSync = 1002;
-constexpr UINT_PTR kIdmTest = 1003;
-constexpr UINT_PTR kIdmStartup = 1004;
-constexpr UINT_PTR kIdmQuit = 1005;
+enum MenuId : UINT_PTR {
+    kIdmSettings = 1001,
+    kIdmSync,
+    kIdmTest,
+    kIdmStartup,
+    kIdmQuit,
+};
 
 std::atomic<HWND> g_hwnd{nullptr};
 HICON g_icon = nullptr;
@@ -32,37 +34,38 @@ std::function<void(TrayCommand)> g_on_command;
 std::mutex g_tip_mutex;
 std::string g_last_tip;
 
-/// ツールチップ文字列を安全にコピー
-void copy_tip(wchar_t (&dst)[128], std::wstring_view src) {
-    const size_t n = std::min(src.size(), static_cast<size_t>(127));
-    if (n > 0) std::wmemcpy(dst, src.data(), n);
-    dst[n] = L'\0';
+void emit(TrayCommand cmd) {
+    if (g_on_command) g_on_command(cmd);
 }
 
-/// トレイアイコンをタスクバーへ登録
-void add_tray_icon(HWND hwnd, std::wstring_view tip) {
+// トレイアイコンを追加または更新
+void notify_tray_icon(HWND hwnd, DWORD action, const wchar_t* tip, bool with_icon) {
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
     nid.uID = kTrayIconId;
-    nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-    nid.uCallbackMessage = kWmTrayIcon;
-    nid.hIcon = g_icon;
-    copy_tip(nid.szTip, tip);
-    Shell_NotifyIconW(NIM_ADD, &nid);
+    if (tip) {
+        nid.uFlags |= NIF_TIP;
+        wcsncpy_s(nid.szTip, tip, _TRUNCATE);
+    }
+    if (with_icon) {
+        nid.uFlags |= NIF_MESSAGE | NIF_ICON;
+        nid.uCallbackMessage = kWmTrayIcon;
+        nid.hIcon = g_icon;
+    }
+    Shell_NotifyIconW(action, &nid);
 }
 
-/// 右クリックメニューを表示
+// 右クリックメニューを表示
 void show_context_menu(HWND hwnd) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    const UINT startup_flags = is_startup_enabled() ? (MF_STRING | MF_CHECKED) : MF_STRING;
     AppendMenuW(menu, MF_STRING, kIdmSettings, L"設定");
     AppendMenuW(menu, MF_STRING, kIdmSync, L"今すぐ同期");
     AppendMenuW(menu, MF_STRING, kIdmTest, L"通知テスト");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, startup_flags, kIdmStartup, L"スタートアップ登録");
+    AppendMenuW(menu, MF_STRING | (is_startup_enabled() ? MF_CHECKED : 0), kIdmStartup, L"スタートアップ登録");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kIdmQuit, L"終了");
 
@@ -75,72 +78,61 @@ void show_context_menu(HWND hwnd) {
     compact_heap();
 }
 
-void emit_command(TrayCommand cmd) {
-    if (g_on_command) g_on_command(cmd);
-}
-
-/// 電源設定変更イベントを処理
+// 電源設定変更イベントを処理
 void handle_power_setting(const POWERBROADCAST_SETTING* ps) {
     if (!ps || ps->DataLength < sizeof(DWORD)) return;
-
     DWORD val = 0;
     std::memcpy(&val, ps->Data, sizeof(val));
 
     if (IsEqualGUID(ps->PowerSetting, GUID_CONSOLE_DISPLAY_STATE)) {
-        const bool now_on = (val != 0);
-        if (now_on != g_display_on) {
-            g_display_on = now_on;
-            emit_command(now_on ? TrayCommand::DisplayOn : TrayCommand::DisplayOff);
+        if (const bool on = (val != 0); on != g_display_on) {
+            g_display_on = on;
+            emit(on ? TrayCommand::DisplayOn : TrayCommand::DisplayOff);
         }
     } else if (IsEqualGUID(ps->PowerSetting, GUID_POWER_SAVING_STATUS)) {
-        const PowerState cur = query_power_state();
-        if (cur != g_last_power) {
+        if (const PowerState cur = query_power_state(); cur != g_last_power) {
             g_last_power = cur;
-            emit_command(TrayCommand::PowerModeChanged);
+            emit(TrayCommand::PowerModeChanged);
         }
     }
 }
 
 LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (g_wm_taskbar_created != 0 && msg == g_wm_taskbar_created) {
-        std::lock_guard<std::mutex> lock(g_tip_mutex);
-        add_tray_icon(hwnd, g_last_tip.empty() ? L"Meet Pounce - 常駐中" : to_wide(g_last_tip));
+        std::lock_guard lock(g_tip_mutex);
+        const std::wstring tip = g_last_tip.empty() ? L"Meet Pounce - 常駐中" : to_wide(g_last_tip);
+        notify_tray_icon(hwnd, NIM_ADD, tip.c_str(), true);
         return 0;
     }
 
     switch (msg) {
     case kWmTrayIcon:
-        if (LOWORD(lparam) == WM_RBUTTONUP) {
-            show_context_menu(hwnd);
-        } else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) {
-            emit_command(TrayCommand::OpenSettings);
-        }
+        if (LOWORD(lparam) == WM_RBUTTONUP) show_context_menu(hwnd);
+        else if (LOWORD(lparam) == WM_LBUTTONDBLCLK) emit(TrayCommand::OpenSettings);
         return 0;
 
     case WM_COMMAND:
         switch (LOWORD(wparam)) {
-        case kIdmSettings: emit_command(TrayCommand::OpenSettings); break;
-        case kIdmSync:     emit_command(TrayCommand::SyncNow); break;
-        case kIdmTest:     emit_command(TrayCommand::TestToast); break;
+        case kIdmSettings: emit(TrayCommand::OpenSettings); break;
+        case kIdmSync:     emit(TrayCommand::SyncNow); break;
+        case kIdmTest:     emit(TrayCommand::TestToast); break;
         case kIdmStartup:  set_startup(!is_startup_enabled()); break;
         case kIdmQuit:
-            emit_command(TrayCommand::Quit);
+            emit(TrayCommand::Quit);
             DestroyWindow(hwnd);
             break;
-        default: break;
         }
         return 0;
 
     case WM_POWERBROADCAST:
         if (wparam == PBT_APMRESUMEAUTOMATIC) {
             g_last_power = query_power_state();
-            emit_command(TrayCommand::PowerResume);
+            emit(TrayCommand::PowerResume);
         } else if (wparam == PBT_APMPOWERSTATUSCHANGE) {
             // 残量変化では起こさず AC や節約モード切替時のみ通知
-            const PowerState cur = query_power_state();
-            if (cur != g_last_power) {
+            if (const PowerState cur = query_power_state(); cur != g_last_power) {
                 g_last_power = cur;
-                emit_command(TrayCommand::PowerModeChanged);
+                emit(TrayCommand::PowerModeChanged);
             }
         } else if (wparam == PBT_POWERSETTINGCHANGE && lparam != 0) {
             handle_power_setting(reinterpret_cast<const POWERBROADCAST_SETTING*>(lparam));
@@ -161,20 +153,13 @@ LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam
 void update_tray_tooltip(std::string_view tip_text) {
     HWND hwnd = g_hwnd.load(std::memory_order_acquire);
     if (!hwnd) return;
-
     {
-        std::lock_guard<std::mutex> lock(g_tip_mutex);
+        std::lock_guard lock(g_tip_mutex);
         if (g_last_tip == tip_text) return;
         g_last_tip.assign(tip_text);
     }
-
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd;
-    nid.uID = kTrayIconId;
-    nid.uFlags = NIF_TIP;
-    copy_tip(nid.szTip, to_wide(tip_text));
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    const std::wstring wide = to_wide(tip_text);
+    notify_tray_icon(hwnd, NIM_MODIFY, wide.c_str(), false);
 }
 
 int run_tray_loop(std::function<void(TrayCommand)> on_command) {
@@ -187,8 +172,7 @@ int run_tray_loop(std::function<void(TrayCommand)> on_command) {
     g_icon = static_cast<HICON>(LoadImageW(
         hinst, MAKEINTRESOURCEW(1), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
-    if (!g_icon) g_icon = LoadIconW(hinst, MAKEINTRESOURCEW(1));
-    if (!g_icon) g_icon = LoadIconW(nullptr, MAKEINTRESOURCEW(32512));
+    if (!g_icon) g_icon = LoadIconW(nullptr, IDI_APPLICATION);
 
     WNDCLASSW wc{};
     wc.lpfnWndProc = tray_wnd_proc;
@@ -197,16 +181,14 @@ int run_tray_loop(std::function<void(TrayCommand)> on_command) {
     wc.lpszClassName = kTrayClassName;
     RegisterClassW(&wc);
 
-    HWND hwnd = CreateWindowExW(
-        0, kTrayClassName, kTrayClassName, 0,
-        0, 0, 0, 0, nullptr, nullptr, hinst, nullptr);
+    HWND hwnd = CreateWindowExW(0, kTrayClassName, kTrayClassName, 0, 0, 0, 0, 0, nullptr, nullptr, hinst, nullptr);
     if (!hwnd) return 1;
 
     HPOWERNOTIFY h_disp = RegisterPowerSettingNotification(hwnd, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
     HPOWERNOTIFY h_saver = RegisterPowerSettingNotification(hwnd, &GUID_POWER_SAVING_STATUS, DEVICE_NOTIFY_WINDOW_HANDLE);
 
     g_hwnd.store(hwnd, std::memory_order_release);
-    add_tray_icon(hwnd, L"Meet Pounce - 常駐中");
+    notify_tray_icon(hwnd, NIM_ADD, L"Meet Pounce - 常駐中", true);
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -217,11 +199,7 @@ int run_tray_loop(std::function<void(TrayCommand)> on_command) {
     if (h_disp) UnregisterPowerSettingNotification(h_disp);
     if (h_saver) UnregisterPowerSettingNotification(h_saver);
 
-    NOTIFYICONDATAW nid{};
-    nid.cbSize = sizeof(nid);
-    nid.hWnd = hwnd;
-    nid.uID = kTrayIconId;
-    Shell_NotifyIconW(NIM_DELETE, &nid);
+    notify_tray_icon(hwnd, NIM_DELETE, nullptr, false);
     g_hwnd.store(nullptr, std::memory_order_release);
     return static_cast<int>(msg.wParam);
 }

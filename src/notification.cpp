@@ -18,94 +18,65 @@ namespace {
 
 constexpr wchar_t kAppId[] = L"MeetPounce";
 constexpr wchar_t kAppDisplayName[] = L"Meet Pounce";
+constexpr wchar_t kNotifyRegKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\MeetPounce";
 
-/// 通知アプリ情報を一度だけ登録
+// 通知用 AppUserModelId を一度だけ登録
 void ensure_app_registered() {
     static std::once_flag once;
     std::call_once(once, [] {
         reg_set_sz(L"Software\\Classes\\AppUserModelId\\MeetPounce", L"DisplayName", kAppDisplayName);
-        reg_set_dword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\MeetPounce", L"ShowInActionCenter", 1);
-        reg_set_dword(L"Software\\Microsoft\\Windows\\CurrentVersion\\Notifications\\Settings\\MeetPounce", L"Enabled", 1);
+        reg_set_dword(kNotifyRegKey, L"ShowInActionCenter", 1);
+        reg_set_dword(kNotifyRegKey, L"Enabled", 1);
     });
 }
 
-uint32_t read_u32_le(const uint8_t* p) noexcept {
-    return static_cast<uint32_t>(p[0]) |
-           (static_cast<uint32_t>(p[1]) << 8) |
-           (static_cast<uint32_t>(p[2]) << 16) |
-           (static_cast<uint32_t>(p[3]) << 24);
-}
-
-int16_t read_i16_le(const uint8_t* p) noexcept {
-    return static_cast<int16_t>(static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8));
-}
-
-void write_i16_le(uint8_t* p, int16_t v) noexcept {
-    const auto u = static_cast<uint16_t>(v);
-    p[0] = static_cast<uint8_t>(u & 0xFF);
-    p[1] = static_cast<uint8_t>(u >> 8);
-}
-
-/// WAV を同期再生してヒープ圧縮
-void play_sound_sync(std::wstring path, uint32_t sound_volume) {
-    if (sound_volume != 100) {
-        if (auto wav = read_file_bytes(path)) {
-            boost_wav_in_place(*wav, sound_volume);
-            PlaySoundW(reinterpret_cast<LPCWSTR>(wav->data()), nullptr, SND_SYNC | SND_MEMORY);
-            wav->clear();
-            wav->shrink_to_fit();
-            compact_heap();
-            return;
+// Windows 標準 WAV を指定音量で同期再生
+void play_sound_sync(std::string_view sound_type, uint32_t sound_volume) {
+    const std::string_view file = (sound_volume > 0) ? resolve_sound_file(sound_type) : std::string_view{};
+    if (!file.empty()) {
+        const std::wstring path = L"C:\\Windows\\Media\\" + to_wide(file);
+        if (sound_volume != 100) {
+            if (auto wav = read_file_bytes(path)) {
+                boost_wav_in_place(*wav, sound_volume);
+                PlaySoundW(reinterpret_cast<LPCWSTR>(wav->data()), nullptr, SND_SYNC | SND_MEMORY);
+                wav->clear();
+                wav->shrink_to_fit();
+                compact_heap();
+                return;
+            }
         }
+        PlaySoundW(path.c_str(), nullptr, SND_SYNC | SND_FILENAME);
     }
-    PlaySoundW(path.c_str(), nullptr, SND_SYNC | SND_FILENAME);
     compact_heap();
 }
 
-/// トースト送信と音声再生を 1 スレッドで実行
-bool show_toast_and_sound_sync(
-    std::string xml,
-    std::string sound_type,
-    uint32_t sound_volume) {
+// トースト送信と音声再生を実行し COM リソースを即時解放
+bool show_toast_and_sound_sync(std::string xml, std::string sound_type, uint32_t sound_volume) {
     ensure_app_registered();
 
     bool ok = false;
-    bool apartment_inited = false;
+    bool inited = false;
     try {
         winrt::init_apartment(winrt::apartment_type::multi_threaded);
-        apartment_inited = true;
+        inited = true;
     } catch (...) {
-        // 既に初期化済みなら既存アパートメントを利用
     }
 
     try {
-        using winrt::Windows::Data::Xml::Dom::XmlDocument;
-        using winrt::Windows::UI::Notifications::ToastNotification;
-        using winrt::Windows::UI::Notifications::ToastNotificationManager;
-
-        XmlDocument doc;
+        winrt::Windows::Data::Xml::Dom::XmlDocument doc;
         doc.LoadXml(to_wide(xml));
-
-        ToastNotification toast(doc);
-        auto notifier = ToastNotificationManager::CreateToastNotifier(kAppId);
-        notifier.Show(toast);
+        winrt::Windows::UI::Notifications::ToastNotification toast(doc);
+        winrt::Windows::UI::Notifications::ToastNotificationManager::CreateToastNotifier(kAppId).Show(toast);
         ok = true;
     } catch (...) {
-        ok = false;
     }
 
-    // WinRT キャッシュと未使用 COM DLL を即時解放
     winrt::clear_factory_cache();
     CoFreeUnusedLibrariesEx(0, 0);
-    if (apartment_inited) {
-        winrt::uninit_apartment();
-    }
+    if (inited) winrt::uninit_apartment();
 
-    if (ok) {
-        play_sound(sound_type, sound_volume, true);
-    } else {
-        compact_heap();
-    }
+    if (ok) play_sound_sync(sound_type, sound_volume);
+    else compact_heap();
     return ok;
 }
 
@@ -121,8 +92,7 @@ std::string_view resolve_sound_file(std::string_view sound_type) noexcept {
 }
 
 std::string format_time_text(int64_t minutes_left) {
-    if (minutes_left <= 0) return "まもなく開始";
-    return std::to_string(minutes_left) + "分後に開始";
+    return (minutes_left <= 0) ? "まもなく開始" : (std::to_string(minutes_left) + "分後に開始");
 }
 
 std::string_view format_service_name(std::string_view service) noexcept {
@@ -138,23 +108,13 @@ std::string build_toast_xml(
     std::string_view service,
     std::string_view meeting_url,
     int64_t minutes_left) {
-    const std::string title_esc = escape_xml(title);
-    const std::string service_esc = escape_xml(format_service_name(service));
-    const std::string time_text = format_time_text(minutes_left);
-
-    std::string xml;
-    xml.reserve(320 + title_esc.size() + meeting_url.size());
-    xml += "<toast scenario=\"reminder\"><visual><binding template=\"ToastGeneric\"><text>";
-    xml += title_esc;
-    xml += "</text><text>";
-    xml += service_esc;
-    xml += " ・ ";
-    xml += time_text;
-    xml += "</text></binding></visual><actions>";
+    std::string xml = "<toast scenario=\"reminder\"><visual><binding template=\"ToastGeneric\"><text>" +
+                      escape_xml(title) + "</text><text>" +
+                      escape_xml(format_service_name(service)) + " ・ " + format_time_text(minutes_left) +
+                      "</text></binding></visual><actions>";
     if (!meeting_url.empty()) {
-        xml += "<action content=\"参加する\" activationType=\"protocol\" arguments=\"";
-        xml += escape_xml(meeting_url);
-        xml += "\" />";
+        xml += "<action content=\"参加する\" activationType=\"protocol\" arguments=\"" +
+               escape_xml(meeting_url) + "\" />";
     }
     xml += "</actions><audio silent=\"true\" /></toast>";
     return xml;
@@ -166,76 +126,50 @@ void boost_wav_in_place(std::vector<uint8_t>& data, uint32_t volume_percent) {
         return;
     }
 
-    size_t start = 0;
-    size_t end = 0;
-    size_t idx = 12;
-    while (idx + 8 <= data.size()) {
-        const size_t size = read_u32_le(data.data() + idx + 4);
+    size_t start = 0, end = 0;
+    for (size_t idx = 12; idx + 8 <= data.size();) {
+        uint32_t chunk_size = 0;
+        std::memcpy(&chunk_size, data.data() + idx + 4, sizeof(chunk_size));
         if (std::memcmp(data.data() + idx, "data", 4) == 0) {
             start = idx + 8;
-            end = (size <= data.size() - start) ? (start + size) : data.size();
+            end = std::min(data.size(), start + static_cast<size_t>(chunk_size));
             break;
         }
-        if (size > data.size() - (idx + 8)) break;
-        idx += 8 + size;
+        if (chunk_size > data.size() - (idx + 8)) break;
+        idx += 8 + chunk_size;
     }
     if (start == 0 || start + 2 > end) return;
 
-    int32_t max_peak = 0;
-    for (size_t i = start; i + 2 <= end; i += 2) {
-        const int32_t s = read_i16_le(data.data() + i);
-        const int32_t abs_s = (s == -32768) ? 32767 : std::abs(s);
-        if (abs_s > max_peak) max_peak = abs_s;
-    }
-    if (max_peak == 0) return;
+    auto get_i16 = [&](size_t pos) {
+        int16_t s = 0;
+        std::memcpy(&s, data.data() + pos, sizeof(s));
+        return s;
+    };
 
-    const float norm_gain = std::max(31000.0f / static_cast<float>(max_peak), 1.0f);
-    const uint32_t vol = std::min(volume_percent, 500u);
-    float total_gain = 1.0f;
-    if (vol <= 100) {
-        total_gain = static_cast<float>(vol) / 100.0f;
-    } else if (vol <= 200) {
-        const float t = static_cast<float>(vol - 100) / 100.0f;
-        total_gain = 1.0f + (norm_gain - 1.0f) * t;
-    } else {
-        const float t = static_cast<float>(vol - 200) / 100.0f;
-        total_gain = norm_gain * (1.0f + 0.5f * t);
+    int32_t peak = 0;
+    for (size_t i = start; i + 2 <= end; i += 2) {
+        const int32_t s = get_i16(i);
+        peak = std::max(peak, s == -32768 ? 32767 : std::abs(s));
     }
+    if (peak == 0) return;
+
+    const float norm = std::max(31000.0f / static_cast<float>(peak), 1.0f);
+    const float vol = static_cast<float>(std::min(volume_percent, 500u));
+    float gain = vol / 100.0f;
+    if (vol > 200.0f) gain = norm * (1.0f + 0.5f * (vol - 200.0f) / 100.0f);
+    else if (vol > 100.0f) gain = 1.0f + (norm - 1.0f) * (vol - 100.0f) / 100.0f;
 
     for (size_t i = start; i + 2 <= end; i += 2) {
-        float val = static_cast<float>(read_i16_le(data.data() + i)) * total_gain;
-        if (total_gain > norm_gain) {
+        float val = static_cast<float>(get_i16(i)) * gain;
+        if (gain > norm) {
             const float x = val / 32768.0f;
-            const float abs_x = std::fabs(x);
-            if (abs_x > 0.85f) {
-                const float excess = abs_x - 0.85f;
-                const float sign = (x < 0.0f) ? -1.0f : 1.0f;
-                val = sign * (0.85f + 0.14f * (excess / (1.0f + excess))) * 32768.0f;
+            if (const float ax = std::fabs(x); ax > 0.85f) {
+                const float ex = ax - 0.85f;
+                val = std::copysign(0.85f + 0.14f * (ex / (1.0f + ex)), x) * 32768.0f;
             }
         }
-        val = std::clamp(val, -31000.0f, 31000.0f);
-        write_i16_le(data.data() + i, static_cast<int16_t>(val));
-    }
-}
-
-void play_sound(std::string_view sound_type, uint32_t sound_volume, bool wait) {
-    if (sound_volume == 0) {
-        compact_heap();
-        return;
-    }
-    const std::string_view file_name = resolve_sound_file(sound_type);
-    if (file_name.empty()) {
-        compact_heap();
-        return;
-    }
-
-    std::wstring path = L"C:\\Windows\\Media\\";
-    path += to_wide(file_name);
-
-    if (wait) {
-        play_sound_sync(std::move(path), sound_volume);
-    } else {
-        std::thread(play_sound_sync, std::move(path), sound_volume).detach();
+        const auto out = static_cast<int16_t>(std::clamp(val, -31000.0f, 31000.0f));
+        std::memcpy(data.data() + i, &out, sizeof(out));
     }
 }
 
